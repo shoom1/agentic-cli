@@ -13,8 +13,8 @@ API faked offline (``FakeAPI``), the provider clients retrying nothing.
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
+from typing import Any
 
 import anthropic
 import httpx
@@ -31,7 +31,7 @@ from agentic_cli.workflow.context import OVERFLOW_ERROR_CODE, overflow_message  
 from agentic_cli.workflow.deepagents.manager import DeepAgentsWorkflowManager  # noqa: E402
 from agentic_cli.workflow.events import EventType, WorkflowEvent  # noqa: E402
 from agentic_cli.workflow.permissions import EXEMPT  # noqa: E402
-from tests.workflow.adk.fakes import FakeAPI  # noqa: E402
+from tests.workflow.adk.fakes import FakeAPI, http_library  # noqa: E402
 from tests.workflow.langchain_fakes import anthropic_reply, route  # noqa: E402
 from tests.workflow.test_manager_models import route as route_adk  # noqa: E402
 
@@ -166,8 +166,33 @@ def errors(events: list[WorkflowEvent]) -> list[WorkflowEvent]:
 
 
 def anthropic_error(response: httpx.Response) -> str:
-    """What the Anthropic SDK says of ``response``, which ends the error's text."""
-    return f"Error code: {response.status_code} - {json.loads(response.content)}"
+    """What the Anthropic SDK says of ``response``, which ends the error's text.
+
+    Asked of the SDK itself, on a client whose transport answers with
+    ``response``: its wording changes between releases ("Error code: 429 -
+    {...}" before anthropic 2.18, "429 <message> (path: ..., type: ...)" from it).
+    """
+    library = http_library(anthropic.Anthropic)  # httpx2 from anthropic 1.x
+
+    def answer(request: Any) -> Any:
+        return library.Response(
+            response.status_code,
+            headers=response.headers.multi_items(),
+            content=response.content,
+        )
+
+    client = anthropic.Anthropic(
+        api_key="test-key",
+        max_retries=0,
+        http_client=library.Client(transport=library.MockTransport(answer)),
+    )
+    with pytest.raises(anthropic.APIStatusError) as raised:
+        client.messages.create(
+            model="claude-opus-4-7",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "Hello."}],
+        )
+    return str(raised.value)
 
 
 def assert_failed(error: WorkflowEvent, backend: str, response: httpx.Response) -> None:
