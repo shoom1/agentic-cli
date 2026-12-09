@@ -6,15 +6,93 @@ and document chunking for efficient retrieval.
 
 from __future__ import annotations
 
+import os
 import platform
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from agentic_cli.memory._core.chunking import chunk_text
+from agentic_cli.memory._core.log import get_logger
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
+
+logger = get_logger("agentic_cli.memory.embeddings")
+
+# Every service's model loads one at a time: each load turns huggingface_hub's
+# progress bars off and back on (_quiet_downloads), a switch for the whole process.
+_LOADING = threading.Lock()
+
+# A model is in the cache once its config and one of these are: a download
+# stopped part-way (the weights come last) is a download again.
+_WEIGHTS = (
+    "model.safetensors",
+    "pytorch_model.bin",
+    "model.safetensors.index.json",
+    "pytorch_model.bin.index.json",
+)
+
+
+def _in_cache(model_name: str) -> bool | None:
+    """Whether ``model_name`` loads without a download: a local folder, or a
+    model whose config and weights are in the cache sentence-transformers
+    reads (``SENTENCE_TRANSFORMERS_HOME``, else Hugging Face's). None when it
+    cannot tell (no huggingface_hub, a name the hub refuses)."""
+    if os.path.isdir(model_name):
+        return True
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cache_dir = os.getenv("SENTENCE_TRANSFORMERS_HOME") or None
+
+        def cached(repo: str, file: str) -> bool:
+            found = try_to_load_from_cache(repo, file, cache_dir=cache_dir)
+            return isinstance(found, str)
+
+        # sentence-transformers looks a bare name up under its organization
+        # first, and a few plain transformers models as named.
+        repos = [model_name]
+        if "/" not in model_name:
+            repos.insert(0, f"sentence-transformers/{model_name}")
+        return any(
+            cached(repo, "config.json") and any(cached(repo, w) for w in _WEIGHTS)
+            for repo in repos
+        )
+    except Exception:
+        return None
+
+
+@contextmanager
+def _quiet_downloads() -> Iterator[None]:
+    """huggingface_hub's progress bars off while a model loads.
+
+    It draws them on stderr whenever that is a terminal: in the CLI, over its
+    prompt, where all output goes through the session. The switch is the
+    process's, so it is turned back on after, unless the application had
+    turned it off; ``HF_HUB_DISABLE_PROGRESS_BARS=0`` keeps the bars.
+    """
+    try:
+        from huggingface_hub import constants
+        from huggingface_hub.utils import (
+            are_progress_bars_disabled,
+            disable_progress_bars,
+            enable_progress_bars,
+        )
+    except ImportError:
+        yield
+        return
+    kept = getattr(constants, "HF_HUB_DISABLE_PROGRESS_BARS", None) is False
+    if kept or are_progress_bars_disabled():
+        yield
+        return
+    disable_progress_bars()
+    try:
+        yield
+    finally:
+        enable_progress_bars()
 
 
 def resolve_embedding_device(preference: str = "auto") -> str:
@@ -113,6 +191,9 @@ class EmbeddingService:
     def model(self) -> SentenceTransformer:
         """Get the sentence transformer model (loaded once, on first use).
 
+        A model not in the cache is downloaded, said first in one warning
+        (``embedding_model_downloading``), with no progress bars.
+
         Raises:
             Exception: the model did not load, now or on an earlier use.
         """
@@ -123,7 +204,14 @@ class EmbeddingService:
                 try:
                     from sentence_transformers import SentenceTransformer
 
-                    model = SentenceTransformer(self.model_name, device=self.device)
+                    with _LOADING, _quiet_downloads():
+                        if _in_cache(self.model_name) is False:
+                            logger.warning(
+                                "embedding_model_downloading",
+                                model=self.model_name,
+                                note="once: later starts load it from the cache",
+                            )
+                        model = SentenceTransformer(self.model_name, device=self.device)
                     dimension = model.get_sentence_embedding_dimension()
                 except Exception as e:
                     self._load_error = e
@@ -149,7 +237,9 @@ class EmbeddingService:
             List of floats representing the embedding vector.
         """
         with self._lock:
-            embedding = self.model.encode(text, convert_to_numpy=True)
+            embedding = self.model.encode(
+                text, convert_to_numpy=True, show_progress_bar=False
+            )
         return embedding.tolist()
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
