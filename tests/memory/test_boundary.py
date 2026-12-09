@@ -33,6 +33,7 @@ TESTS = ROOT / "tests" / "memory"
 LIBRARIES = {
     "numpy", "structlog", "torch", "sentence_transformers", "nltk",
     "pypdf", "html2text", "trafilatura",
+    "huggingface_hub",  # sentence-transformers' own: its download progress bars and cache
 }
 TEST_LIBRARIES = LIBRARIES | {"pytest"}
 PUBLIC_MODULES = {"agentic_cli.memory", "agentic_cli.memory.kb"}

@@ -3484,6 +3484,19 @@ step; each entry says what to use instead.
 
 ### Fixed
 
+- **The embedding model's first download draws no progress bars over the
+  prompt.** The knowledge base loads its model as it opens, and on a first
+  run sentence-transformers downloads it (about 90 MB for the default
+  `all-MiniLM-L6-v2`) through huggingface_hub, whose progress bars went
+  straight to the terminal, over the CLI's prompt. The load now turns them
+  off for its duration (turned back on after, unless the application had
+  them off; `HF_HUB_DISABLE_PROGRESS_BARS=0` keeps them) and says it
+  downloads in one warning, `embedding_model_downloading`: a model whose
+  config and weights are in the cache sentence-transformers reads
+  (`SENTENCE_TRANSFORMERS_HOME`, else Hugging Face's), or a local folder,
+  loads without it. `EmbeddingService.embed_text` draws no "Batches" bar
+  either, which sentence-transformers showed for every query with
+  `log_level` at info or debug (`embed_batch` already drew none).
 - **google-adk 2.15: a Claude refusal reads as before, Deep Agents'
   `load_skill` answers as ADK's, and Ctrl+C during a tool call warns of
   nothing.** From 2.15, ADK's Claude adapter gives a reply with nothing in
