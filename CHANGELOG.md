@@ -672,22 +672,24 @@ the start of the entry's title.
   `recent_messages` and the conversation's row, the outside-content mark the
   runs brought written with it. A line says what it tells ("↻ Background
   sub-agent ended: researcher-1 (completed) — telling the main agent."), the
-  status bar's `↻N` counts the runs waiting with the finished jobs (in a
-  view they wait for `/back`), a startup that opens the conversation names
-  them ("A background sub-agent ended since the main agent was last told: it
-  is told once the app is idle."), and Ctrl+C stops a notice turn told while
-  the app waits (a key binding of its own, active only then). A notice whose
-  turn could not start (the conversation open in another process, the turn
-  refused or failed before it ran) is said once and not tried again for the
-  same runs until a turn you type has run (it is tried after that turn), a
-  run ends or the conversation is opened anew; the 2-second tick never
-  retries it. `/agent <id>` waits for a notice turn told while the app waits
-  before it opens the view. New (provisional): the manager's `untold_background()`,
-  `tell_background()` and `on_background_end(callback)`,
-  `AgentRuns.mark_told`, `agentic_cli.workflow.agents.envelope`'s
-  `background_notice`, `record_envelope`, `BACKGROUND_NOTICE_HEADER`,
-  `BACKGROUND_NOTICE_ASK`, `BACKGROUND_NOTICE_ASK_SEVERAL` and
-  `INTERRUPTED_AT_CLOSE`, `ConversationCore.deliver_background`,
+  status bar's `↻N` counts the runs waiting with the finished jobs (in a view
+  they wait for `/back`; `/jobs resume`, which tells none of them, is named
+  for the jobs alone: `↻2 to resume (1: /jobs resume)`), a startup that opens
+  the conversation names them ("A background sub-agent ended since the main
+  agent was last told: it is told once the app is idle."), and Ctrl+C stops a
+  notice turn told while the app waits (a key binding of its own, active only
+  then). A notice whose turn could not start (the conversation open in another
+  process, the turn refused or failed before it ran) is said once and not
+  tried again for the same runs until a turn you type has run (it is tried
+  after that turn), a run ends or the conversation is opened anew; the
+  2-second tick never retries it. `/agent <id>` waits for a notice turn told
+  while the app waits before it opens the view. New (provisional): the
+  manager's `untold_background()`, `tell_background()` and
+  `on_background_end(callback)`, `AgentRuns.mark_told`,
+  `agentic_cli.workflow.agents.envelope`'s `background_notice`,
+  `record_envelope`, `BACKGROUND_NOTICE_HEADER`, `BACKGROUND_NOTICE_ASK`,
+  `BACKGROUND_NOTICE_ASK_SEVERAL` and `INTERRUPTED_AT_CLOSE`,
+  `ConversationCore.deliver_background`,
   `MessageProcessor.process_background`, `BACKGROUND_TELLING` and
   `BACKGROUND_TELLING_ONE` (in `agentic_cli.cli.message_processor`),
   `WorkflowController.on_background_end`, `JobMonitor`'s `tell_background=`

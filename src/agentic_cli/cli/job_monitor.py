@@ -308,9 +308,10 @@ class JobMonitor:
         ``waiting``: how many finished jobs wait for the current
         conversation (``_waiting``); ``untold``: how many of its background
         sub-agents ended untold (``_untold``). Together they are the ``↻N``
-        cue, which names ``/jobs resume`` only when a job waits that nothing
-        tells on its own (``job_auto_resume`` off): background sub-agents
-        are told on their own.
+        cue, which names ``/jobs resume`` only for the jobs nothing tells on
+        their own (``job_auto_resume`` off), with their count when
+        background sub-agents wait too (``↻2 to resume (1: /jobs resume)``):
+        those are told on their own, and ``/jobs resume`` tells none of them.
         """
         from agentic_cli.tools.jobs.backends import TERMINAL_STATES
 
@@ -352,12 +353,15 @@ class JobMonitor:
             parts.append("jobs: " + ", ".join(active))
         parts.extend(label for label, _ in self._notes)
         if waiting or untold:
-            # Off, nothing resumes the jobs on their own: the cue says how to.
+            # Off, nothing resumes the jobs on their own: the cue says how to,
+            # for them alone.
             count = waiting + untold
-            parts.append(
-                f"↻{count}: /jobs resume" if waiting and not auto_resume
-                else f"↻{count} to resume"
-            )
+            if not waiting or auto_resume:
+                parts.append(f"↻{count} to resume")
+            elif untold:
+                parts.append(f"↻{count} to resume ({waiting}: /jobs resume)")
+            else:
+                parts.append(f"↻{count}: /jobs resume")
         return " · ".join(parts) if parts else None
 
     @staticmethod
