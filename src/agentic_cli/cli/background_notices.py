@@ -17,9 +17,10 @@ manager it publishes), when the startup resume is done, and at the job
 monitor's tick, which finds the runs that ended while the app was not idle
 (``due``). A notice whose turn could not start is not tried by the tick: it
 is tried after the next turn the user types (``tell``). The prompt stays open
-meanwhile, as for a view's run: a line typed
-then waits for the turn lock, and Ctrl+C stops the notice turn through a
-binding of the session's own (``bind_ctrl_c``), active only while it runs.
+meanwhile, as for a view's run: a line typed then waits for the turn lock,
+``/agent <id>`` waits for the notice turn to end before it opens the view
+(``open_view``), and Ctrl+C stops the notice turn through a binding of the
+session's own (``bind_ctrl_c``), active only while it runs.
 Its runs were marked told as its turn started: they are not told again.
 """
 

@@ -608,7 +608,10 @@ the start of the entry's title.
   the app waits (a key binding of its own, active only then). A notice whose
   turn could not start (the conversation open in another process, the turn
   refused or failed before it ran) is said once and not tried again for the
-  same runs. New (provisional): the manager's `untold_background()`,
+  same runs until a turn you type has run (it is tried after that turn), a
+  run ends or the conversation is opened anew; the 2-second tick never
+  retries it. `/agent <id>` waits for a notice turn told while the app waits
+  before it opens the view. New (provisional): the manager's `untold_background()`,
   `tell_background()` and `on_background_end(callback)`,
   `AgentRuns.mark_told`, `agentic_cli.workflow.agents.envelope`'s
   `background_notice`, `record_envelope`, `BACKGROUND_NOTICE_HEADER`,

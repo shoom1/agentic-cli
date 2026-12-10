@@ -41,9 +41,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
+from agentic_cli.logging import Loggers
 from agentic_cli.workflow.events import EventType, WorkflowEvent
 from agentic_cli.workflow.sessions import RunRef, SessionRef, get_active_turn
 from agentic_cli.workflow.tool_summaries import delegation_summary
+
+logger = Loggers.workflow()
 
 #: A run's statuses: started, then how it works while it does, then one end.
 RUN_STARTED = "started"
@@ -395,7 +398,10 @@ class AgentRuns:
         seen makes the record and the instance too). ``AGENT_INSTANCE`` sets a
         known instance's status without a run. Any other event changes
         nothing, and neither does a working status of a run that has ended
-        or was never started.
+        or was never started. A cancelled end must name who cancelled it
+        (``cancelled_by``: ``parent``, ``user`` or ``limit``); one that does
+        not is logged and recorded ``failed``, since its record would not
+        read back.
         """
         ref = event.run
         if ref is None or ref.run is None:
@@ -452,13 +458,27 @@ class AgentRuns:
                 status=RUN_STARTED,
                 started=event.timestamp,
             )
+        error = metadata.get("error")
+        cancelled_by = metadata.get("cancelled_by")
+        if status == RUN_CANCELLED:
+            from agentic_cli.workflow.agents.envelope import CANCELLED_BY
+
+            if cancelled_by not in CANCELLED_BY:
+                # A record that does not say who cancelled it would not read
+                # back (``_run_from``): it is recorded as a failure.
+                logger.warning(
+                    "subagent_cancel_without_who", run=ref.run, cancelled_by=cancelled_by
+                )
+                status = RUN_FAILED
+                error = "cancelled, but the cancel named no one" + (f": {error}" if error else "")
+                cancelled_by = None
         record.status = status
         record.ended = event.timestamp
         record.result = metadata.get("result") or ""
-        record.error = metadata.get("error")
+        record.error = error
         record.partial = bool(metadata.get("partial"))
         record.usage = dict(metadata.get("usage") or {})
-        record.cancelled_by = metadata.get("cancelled_by")
+        record.cancelled_by = cancelled_by
         record.plan, record.tasks = own_plan_and_tasks(metadata)
         _untold_at_end(record)
         self._number_end(conversation, ref.run)

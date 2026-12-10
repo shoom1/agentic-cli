@@ -271,7 +271,9 @@ class ConversationCore:
         #: conversation.
         self._said_not_told: set[tuple[str, str | None]] = set()
         #: The conversation and the background runs a notice could not start
-        #: a turn for (``deliver_background``): not tried again for them.
+        #: a turn for (``deliver_background``): not tried again for them until
+        #: a turn the user types has run, a run ends or the conversation is
+        #: opened anew.
         self._background_stuck: tuple[str | None, frozenset[str]] | None = None
         #: Conversations ``/new`` left on the memory store that the
         #: workflow's store may still hold (the workflow was down then, or
@@ -755,8 +757,9 @@ class ConversationCore:
         under the lock: a notice that ran meanwhile told them. A notice whose
         turn could not start (the conversation open in another process, or
         the turn refused or failed before it ran: its runs still untold) is
-        said once: it is not tried again for the same runs here; a run that
-        ends since, or the conversation opened anew, tries again.
+        said once: it is not tried again for the same runs here until a turn
+        the user types has run (``run_turn`` forgets it), a run ends since, or
+        the conversation is opened anew.
 
         Args:
             parts: The app's parts it runs on.

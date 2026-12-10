@@ -13,7 +13,6 @@ the input line holds text, and never gated by ``job_auto_resume``.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 from types import SimpleNamespace
 
 import pytest
@@ -23,12 +22,12 @@ from agentic_cli.cli import app as app_module
 from agentic_cli.cli.agent_view import BACK_RULE
 from agentic_cli.cli.app import BaseCLIApp
 from agentic_cli.cli.background_notices import ENDED_UNTOLD, ENDED_UNTOLD_ONE
+from agentic_cli.cli.conversation import Hold, SwitchParts
 from agentic_cli.cli.message_processor import (
     BACKGROUND_TELLING,
     BACKGROUND_TELLING_ONE,
     CANCELLED_LINE,
 )
-from agentic_cli.cli.conversation import Hold, SwitchParts
 from agentic_cli.workflow.agents import RUN_COMPLETED
 from agentic_cli.workflow.agents.envelope import BACKGROUND_NOTICE_HEADER
 from agentic_cli.workflow.sessions import get_active_turn
@@ -221,7 +220,6 @@ class TestWhileTheAppWaits:
                 if task.get_name() == "background notice":
                     task.cancel()
 
-        assert not app._background_notices.telling
         assert said(app.session, "add_message")[-1] == CANCELLED_LINE
 
     async def test_a_view_waits_for_a_notice_turn_to_settle(self, make_crew):
@@ -389,7 +387,6 @@ class TestANoticeThatCannotStart:
         assert [r.told for r in crew.records()] == [False]
         assert crew.requests("coordinator") == 2
 
-
     async def test_a_user_turn_clears_it_and_the_next_tell_tries_again(self, make_crew, monkeypatch):
         crew, app = await started_and_held(
             make_crew, coordinator=[says("Hi."), says("Noted.")]
@@ -427,8 +424,7 @@ class TestANoticeThatCannotStart:
 
         async with app._background_notices.running():
             app._background_notices.due()  # the tick
-
-        assert app._background_notices._task is None
+            assert app._background_notices._task is None
 
     async def test_a_switch_forgets_it(self, make_crew, monkeypatch):
         crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])

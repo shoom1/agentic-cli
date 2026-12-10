@@ -1269,3 +1269,39 @@ class TestToldOrNot:
 
         with pytest.raises(ValueError, match="do not read"):
             AgentRuns().restore(ONE, data)
+
+
+class TestACancelledEndNamesWho:
+    """A cancelled end must name who cancelled it: one that does not is
+    recorded failed (its record would not read back), and logged."""
+
+    @pytest.mark.parametrize("given", [None, "nobody"])
+    def test_one_that_names_no_one_is_recorded_failed_and_still_reads_back(
+        self, monkeypatch, given
+    ):
+        from agentic_cli.workflow.agents import runs as runs_module
+
+        logged: list[tuple[str, dict]] = []
+
+        class Recorder:
+            def warning(self, event: str, **fields: Any) -> None:
+                logged.append((event, fields))
+
+        monkeypatch.setattr(runs_module, "logger", Recorder())
+        runs = AgentRuns()
+        ref = background(runs, ONE, "c1", "researcher")
+        in_turn(ONE, lambda: runs.observe(WorkflowEvent.agent_run(
+            ref, "cancelled", call_id="c1", result="Half.", error="stopped",
+            **({"cancelled_by": given} if given is not None else {}),
+        )))
+
+        (record,) = runs.records(ONE)
+        assert (record.status, record.cancelled_by, record.told) == (RUN_FAILED, None, False)
+        assert "named no one" in record.error
+        assert record.result == "Half."
+        assert [(event, fields["run"], fields["cancelled_by"]) for event, fields in logged] == [
+            ("subagent_cancel_without_who", ref.run, given),
+        ]
+        again = AgentRuns()
+        again.restore(ONE, json.loads(json.dumps(runs.export(ONE))))
+        assert [r.status for r in again.records(ONE)] == [RUN_FAILED]
