@@ -16,7 +16,8 @@ import asyncio
 
 import pytest
 
-from agentic_cli.workflow.agents import RUN_COMPLETED, RUN_INPUT_REQUIRED
+from agentic_cli.workflow.agents import RUN_COMPLETED, RUN_INPUT_REQUIRED, RUN_INTERRUPTED
+from agentic_cli.workflow.events import UserInputRequest
 from agentic_cli.workflow.permissions.prompt import ALLOW_ONCE_CHOICE
 from tests.cli.test_background_notices import app_on, quiet_app, said  # noqa: F401 - fixture
 from tests.loop_guard import no_blocking_calls
@@ -222,3 +223,70 @@ class TestEsc:
         assert dialog.body.startswith("researcher-1 (researcher, run 1) asks:\n\nWhich dataset?")
         assert '"response": ""' in crew.results_read("researcher")["r2"]
         assert crew.records()[0].result == "No answer."
+
+
+class TestExit:
+    """Exiting with a request waiting interrupts its run: after the prompt no
+    dialog shows, one on screen is withdrawn by the session's end and not
+    answered, and the exit's release ends the run ``interrupted``, to be
+    named at the next start."""
+
+    async def test_a_request_waiting_at_exit_interrupts_its_run(self, make_crew, project):
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+        app.session.default_buffer.text = "half a line"
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+
+        app.session.default_buffer.text = ""
+        app._background_input.wake()  # the prompt has ended: nobody is asked
+        await asyncio.wait_for(crew.manager.cleanup(), 10)  # the exit's release
+
+        assert shown == []
+        (record,) = crew.records()
+        assert (record.status, record.told) == (RUN_INTERRUPTED, False)
+        assert not (project / "x.txt").exists()
+
+    async def test_a_dialog_on_screen_at_exit_interrupts_its_run(self, make_crew, project):
+        crew, app = await started_and_held(make_crew)
+        on_screen = asyncio.Event()
+        withdrawn = asyncio.get_running_loop().create_future()
+
+        async def dropdown_dialog(**kwargs):
+            on_screen.set()
+            return await withdrawn  # the session's end cancels it, as thinking-prompt does
+
+        app.session.dropdown_dialog.side_effect = dropdown_dialog
+        async with app._background_input.running():
+            HELD["go"].set()
+            await asyncio.wait_for(on_screen.wait(), 10)
+            withdrawn.cancel()  # the app exits with the dialog on screen
+        await asyncio.sleep(0.1)
+        assert crew.records()[0].status == RUN_INPUT_REQUIRED  # not answered
+
+        await asyncio.wait_for(crew.manager.cleanup(), 10)
+
+        (record,) = crew.records()
+        assert (record.status, record.told) == (RUN_INTERRUPTED, False)
+        assert not (project / "x.txt").exists()
+        assert app.session.dropdown_dialog.await_count == 1
+
+    async def test_a_request_that_was_ready_but_is_asked_after_the_prompt_is_not_shown(
+        self, make_crew
+    ):
+        """One that passed ``ready`` and waited for the engine's lock while the
+        prompt ended: no dialog, and it waits for the release to cancel it."""
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+        request = UserInputRequest(request_id="late", tool_name="ask_clarification", prompt="Which?")
+
+        asking = asyncio.create_task(app._background_input.ask(request))
+        await asyncio.sleep(0.05)
+
+        assert (asking.done(), shown) == (False, [])
+        asking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asking
+        HELD["go"].set()
+        await asyncio.wait_for(crew.manager.cleanup(), 10)

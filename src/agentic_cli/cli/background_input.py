@@ -15,13 +15,16 @@ workflow controller publishes). A request first waits (``ready``), its run
   or a switch has ended: ``TurnLock.on_release``), after each line or
   command the app took, and at the job monitor's tick (a line cleared
   without being sent). Another conversation's waits until it is opened;
-- only while the prompt runs (``running``): before it, a request waits for it.
+- only while the prompt runs (``running``): before, it waits for it; after
+  (the app exits), until the exit's release interrupts the run.
 
 Then ``ask`` shows the dialog through the message processor's dialog path,
 one at a time with the turns' (``MessageProcessor.ask``), titled for the
 instance (``researcher-2 · Permission``, ``researcher-2 asks``). Esc gives
 the dialog's default: a permission prompt denies that one call, a question
-gets an empty answer, and the run goes on.
+gets an empty answer, and the run goes on. A dialog the session's end
+withdraws (the app exits with it on screen) leaves its run waiting, as a
+request does after the prompt, until the release interrupts it.
 """
 
 from __future__ import annotations
@@ -93,10 +96,25 @@ class BackgroundInput:
     async def ask(self, request: "UserInputRequest") -> str:
         """Ask the user ``request`` now (the manager's ``ask``): in the view
         of its instance as a turn there asks, else in a dialog of its own;
-        the answer."""
+        the answer.
+
+        After the prompt ended, or when the session's end withdrew the
+        dialog, it waits until its run is interrupted (the exit's release
+        cancels it): no dialog shows, and the run is not answered.
+        """
         app = self._app
-        processor = self._processor_for(request, get_active_turn())
-        return await processor.ask(request, app.session, app.settings)
+        if self._running:
+            processor = self._processor_for(request, get_active_turn())
+            try:
+                return await processor.ask(request, app.session, app.settings)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise  # the run is stopped: the dialog goes with it
+                logger.info("background_request_withdrawn", request_id=request.request_id)
+        # Nobody can answer now: the run waits for the release that interrupts it.
+        await asyncio.get_running_loop().create_future()
+        raise AssertionError("unreachable: only a cancel ends the wait")  # pragma: no cover
 
     def wake(self) -> None:
         """Let each waiting request the user can be asked now go on."""
