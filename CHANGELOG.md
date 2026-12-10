@@ -575,6 +575,69 @@ the start of the entry's title.
 
 ### Added
 
+- **Background sub-agent runs: `AgentConfig.background` and
+  `SubAgentPolicy.background_by_default`, `background_per_call` and
+  `max_background`, on both backends.** The main agent's delegation to a
+  type runs in the background when the type says so (`background=True`; the
+  YAML key `background`), else when the policy's `background_by_default`
+  does; with `background_per_call=True` the main agent's `task` (its own
+  alone) takes a `background` argument (`{"type": "boolean"}`, "Optional:
+  true to run this task in the background (task returns at once and the
+  result comes later, as a notice), false to wait for it; leave it out for
+  the agent's own default.") that chooses for that call. A sub-agent's
+  delegations are blocking whatever is set, and the user's start
+  (`/agent new`) streams in its view as before. `task` then returns at once,
+  `{"success": true, "agent": "researcher-1", "run": "researcher-1#1",
+  "status": "running"}`, and the run works on after the turn; the run's
+  `AGENT_RUN` start says `mode: "background"`, and so does its record. Past
+  `max_background` (4) runs working in a conversation's background trees
+  (background runs and every run under them, which take these slots, never
+  `max_active`'s) a start returns `"status": "queued"` with the note "4
+  agents are already running in the background (the limit); this one starts
+  when one of them finishes." and starts by itself. `task`'s description
+  notes each type that runs in the background for the main agent ("runs in
+  the background: its result comes later, as a notice") and states the
+  limit ("At most 4 sub-agents work in the background at once; more start
+  when one finishes."). A main agent that can start one gets
+  `message_agent`, `stop_agent` and `check_agents` (and its roster) without
+  `follow_ups`: a message to an idle background instance starts its next
+  run in the background (the same start result), a working one is steered,
+  interrupted (`interrupt=true`) or stopped (`cancelled_by: parent`) as a
+  blocking one is, and the user's `/agent stop` stops it. A skill whose type
+  runs in the background for the main agent answers `load_skill` with the
+  start result, the skill's name added. `AgentConfig.background` other than
+  True, False or None is an `AgentGraphError` ("Agent 'researcher' has
+  background 'yes': it must be true or false."), and the root sets none;
+  `SubAgentPolicy` refuses a `background_by_default` or `background_per_call`
+  that is not a bool and a `max_background` that is not a positive int. With
+  the default policy nothing changes: `task`'s schema and description and
+  the main agent's tools are as they were.
+- **A background run outlives the turn that started it.** A task of its own
+  owns it (provisional: the manager's delegations' `background_tree`,
+  `background_slots`, `run_events`, `interrupt_background`,
+  `on_background_end`, `mode_for`, `background_possible`): it runs as a turn
+  of its own (its tree's runs count toward `max_runs_per_turn` there; the
+  start counted in the turn that made it), reports to events of its own
+  (`agentic_cli.workflow.agents.run_events.RunEvents`: the last 1,000 kept,
+  and followed live), and has no input callback: its questions get
+  `UserInputUnavailable` and its permission prompts are denied, as a task's
+  after its turn. The turn's end and its Ctrl+C leave it working (its record
+  `running`, its calls' record kept), a second turn runs beside it, and it
+  ends as a blocking run does (`completed`, its instance `idle`, its slot
+  back); its end is in its record, its tokens in the conversation's ledger
+  by agent and model, in no turn (`turn` None; the status bar's token count
+  is the main agent's), and an outside-content mark it brought is held by
+  the manager and written by a notice to the main agent (`tell_root`). Its
+  result is read with `check_agents` or `/agents`.
+- **A release ends the background runs `interrupted`.** `cleanup()`,
+  `reinitialize()` (a model switch) and the release of a backend switch's
+  old manager first end each background run `interrupted` (not
+  `cancelled`: no one stopped it), while what it runs on is still attached,
+  waiting up to `BACKGROUND_RELEASE_WAIT` (5 s,
+  `agentic_cli.workflow.base_manager`): its records are written and its
+  instance can be continued with `message_agent`. A run still going after
+  the wait is logged (`background_run_outlived_release`) and cancelled
+  again.
 - **The built-in `general_purpose` type: `SubAgentPolicy.general_purpose`, on
   both backends.** With `general_purpose=True` (False by default; True with
   no `spawn_sources` is a `ValueError`: "SubAgentPolicy.general_purpose needs
@@ -1039,7 +1102,9 @@ the start of the entry's title.
   runs, the most one turn may start. Answer with what you have."}`;
   `task`'s description says "At most 20 runs per turn."), `max_open` (20:
   a conversation keeps at most that many sub-agent instances open between
-  their runs; past it the oldest idle one is closed) and `limits`,
+  their runs; past it the oldest idle one is closed), `background_by_default`,
+  `background_per_call` and `max_background` (False, False and 4: see
+  **Background sub-agent runs…**) and `limits`,
   every run's `AgentLimits` (`DEFAULT_LIMITS`,
   `AgentLimits(max_model_calls=100)`, unless the app sets its own). A
   policy's own `limits` replace `DEFAULT_LIMITS` whole:
@@ -1208,7 +1273,9 @@ the start of the entry's title.
   (`WorkflowEvent.agent_run`; `metadata["status"]` `started`, with its
   brief's title, the brief's filled fields (`brief`), who started it
   (`started_by`: `agent:<instance>`, `agent:root` for the main agent) and
-  how it runs (`mode`: `blocking`, its caller waiting for it), then, while
+  how it runs (`mode`: `blocking`, its caller waiting for it, or
+  `background`, the main agent's call having returned a start result at
+  once), then, while
   it works, `queued` (waiting for a free working slot: to start, or to
   take its own back once the user has answered while another run works in
   it), `running` (once it has one) and `input_required` (waiting on the
