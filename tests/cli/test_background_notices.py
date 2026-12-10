@@ -297,6 +297,39 @@ class TestAfterATurn:
         assert [r.told for r in crew.records()] == [True, True]
 
 
+class TestWhileACommandRuns:
+    """A line or command being handled makes the app not idle, though it
+    holds no turn lock (``/settings``' dialog, the ``/resume`` picker): a run
+    that ends meanwhile is told once the command has ended."""
+
+    async def test_a_run_that_ends_under_the_settings_dialog_is_told_after_it(self, make_crew):
+        crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
+        on_screen = asyncio.Event()
+        closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def show_dialog(dialog):
+            on_screen.set()
+            return await closed  # None: Cancel
+
+        app.session.show_dialog.side_effect = show_dialog
+
+        async with app._background_notices.running():
+            command = asyncio.create_task(app.process_input("/settings"))
+            await asyncio.wait_for(on_screen.wait(), 10)
+            HELD["go"].set()
+            await until(lambda: not crew.background())
+            app._background_notices.due()  # a tick
+            assert not app._background_notices.telling  # nothing under the dialog
+            assert [r.told for r in crew.records()] == [False]
+
+            closed.set_result(None)
+            await asyncio.wait_for(command, 10)
+            await until(lambda: crew.records()[0].told)
+            await asyncio.wait_for(app._background_notices.settled(), 10)
+
+        assert said(app.session, "add_response")[-1] == "Noted."
+
+
 class TestInAView:
     async def test_it_waits_in_a_view_and_back_tells_it(self, make_crew):
         crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])

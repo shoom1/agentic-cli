@@ -10,9 +10,10 @@ workflow controller publishes). A request first waits (``ready``), its run
 - at once in the view of the run's instance (or of a run it works under),
   where the prompt shows as in a turn;
 - else once the run's conversation is the open one and it is idle
-  (``BackgroundNotices.idle``: no turn, no view, an empty input line): at
-  once, else when the turn lock is let go (a turn, a notice, ``/compact``
-  or a switch has ended: ``TurnLock.on_release``), after each line or
+  (``BackgroundNotices.idle``: no turn, no line or command being handled,
+  no view, an empty input line): at once, else when the turn lock is let go
+  (a turn, a notice, ``/compact`` or a switch has ended:
+  ``TurnLock.on_release``) outside a line or command, after each line or
   command the app took, and at the job monitor's tick (a line cleared
   without being sent). Another conversation's waits until it is opened;
 - only while the prompt runs (``running``): before, it waits for it; after
@@ -163,7 +164,10 @@ class BackgroundInput:
         view = app.agent_view
         if view is not None:
             return self._in_view(view, request, conversation)
-        if not app._background_notices.idle():
+        # A line or command being handled holds the request, also when it is
+        # woken from inside one (a turn's end there lets the turn lock go):
+        # the handler's end wakes it again.
+        if app._handling_input or not app._background_notices.idle():
             return False
         return conversation == _open_conversation(app)
 

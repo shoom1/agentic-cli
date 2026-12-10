@@ -2,9 +2,10 @@
 
 A background run that ended waits untold (the manager's
 ``untold_background``) until the CLI finds its conversation open and idle:
-no turn runs (the turn lock is free), no sub-agent's view is open, and the
-input line is empty. Then one notice turn tells the main agent every run of
-the conversation that ended since the last
+no turn runs (the turn lock is free), no line or command is being handled
+(``/settings``' dialog, the ``/resume`` picker), no sub-agent's view is open,
+and the input line is empty. Then one notice turn tells the main agent every
+run of the conversation that ended since the last
 (``ConversationCore.deliver_background``, drawn as a job's notice is), and
 the runs that ended while it ran are the next notice, told right after it.
 ``job_auto_resume`` does not gate it: that setting is the jobs'.
@@ -13,10 +14,11 @@ It is tried, in the task of whoever asks, after a user turn, when a
 conversation is opened (``/resume``) and on ``/back`` (``tell``); and, in a
 task of its own, while the app waits at the prompt, as a background run ends
 (the manager's ``on_background_end``, which the controller installs on every
-manager it publishes), when the startup resume is done, and at the job
-monitor's tick, which finds the runs that ended while the app was not idle
-(``due``). A notice whose turn could not start is not tried by the tick: it
-is tried after the next turn the user types (``tell``). The prompt stays open
+manager it publishes), when a line or command has been handled, when the
+startup resume is done, and at the job monitor's tick, which finds the runs
+that ended while the app was not idle (``due``). A notice whose turn could
+not start is not tried by the tick: it is tried after the next turn the user
+types (``tell``). The prompt stays open
 meanwhile, as for a view's run: a line typed then waits for the turn lock,
 ``/agent <id>`` waits for the notice turn to end before it opens the view
 (``open_view``), and Ctrl+C stops the notice turn through a binding of the
@@ -103,12 +105,16 @@ class BackgroundNotices:
 
     def idle(self) -> bool:
         """Whether the open conversation is idle: the workflow ready, no turn
-        (the turn lock free), no sub-agent's view, no dialog of a background
-        sub-agent's request on screen and an empty input line."""
+        (the turn lock free), no line or command being handled but the
+        caller's own (``BaseCLIApp._handling_input``: a command holds no
+        turn lock; the handler tells at its own end), no sub-agent's view, no
+        dialog of a background sub-agent's request on screen and an empty
+        input line."""
         app = self._app
         return (
             app._workflow_controller.is_ready
             and not app._turn_lock.locked()
+            and not (app._handling_input - {asyncio.current_task()})
             and not app._background_input.showing
             and app.agent_view is None
             and not input_line(app.session)

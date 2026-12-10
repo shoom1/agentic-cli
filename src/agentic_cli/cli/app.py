@@ -1055,6 +1055,12 @@ class BaseCLIApp:
         if not user_input:
             return
 
+        # While it is handled the app is not idle (``_handling_input``),
+        # though a command holds no turn lock (``/settings``' dialog, the
+        # ``/resume`` picker): no notice or background dialog comes under it.
+        task = asyncio.current_task()
+        if task is not None:
+            self._handling_input.add(task)
         # Route to appropriate handler
         try:
             if user_input.startswith("/"):
@@ -1066,9 +1072,20 @@ class BaseCLIApp:
             else:
                 await self._handle_message(user_input)
         finally:
-            # A view opened or left, a conversation opened, a line sent: a
-            # background request that waits for the user may be asked now.
+            self._handling_input.discard(task)
+            # A view opened or left, a conversation opened, a line sent or a
+            # command ended: the background sub-agents that ended meanwhile
+            # are told, and a request that waits for the user may be asked.
+            self._background_notices.due()
             self._background_input.wake()
+
+    @property
+    def _handling_input(self) -> set[asyncio.Task[Any]]:
+        """The tasks handling a line or a command now (``process_input``):
+        the app is not idle for its background sub-agents meanwhile
+        (``BackgroundNotices.idle``, ``BackgroundInput``). Made on first use
+        (an app built with ``__new__`` too)."""
+        return self.__dict__.setdefault("_handling_input_made", set())
 
     async def _handle_command(self, user_input: str) -> None:
         """Handle slash command execution.

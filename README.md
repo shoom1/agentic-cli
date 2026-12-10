@@ -1589,8 +1589,9 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   with the start result. A background run's question or permission prompt
   waits (the run `input_required`, the status bar saying `agents: 1 needs
   you`) until you can be asked: at once when the conversation is open, no
-  turn runs and the input line is empty, else when the turn ends or the line
-  is sent; in that sub-agent's view, at once. The dialog is titled for it
+  turn or command runs and the input line is empty, else when the turn or
+  the command ends or the line is sent; in that sub-agent's view, at once.
+  The dialog is titled for it
   (`researcher-2 · Permission`, `researcher-2 asks`), and Esc denies that one
   call (a question gets an empty answer) and the run goes on. A program
   answers them with the manager's `set_background_input(ask, ready=...)`
@@ -1604,10 +1605,10 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   left: the memory store keeps one conversation."). A release (a model
   switch, a backend switch, closing the app, with a question waiting too)
   ends it `interrupted`, waiting up to 5 seconds, and it can be continued.
-  Its end reaches the main agent in a
-  notice: as soon as the conversation is open and idle (no turn running, no
-  sub-agent's view open, the input line empty), also while the app waits at
-  the prompt, else when the turn ends, the CLI runs one notice turn for every
+  Its end reaches the main agent in a notice: as soon as the conversation is
+  open and idle (no turn or command running, no sub-agent's view open, the
+  input line empty), also while the app waits at the prompt, else when the
+  turn or the command ends, the CLI runs one notice turn for every
   background run that ended since the last ("[Automatic sub-agent
   notification — not written by the user]", the ask, each run's result
   envelope as JSON), whatever `job_auto_resume` says; each run is told once,

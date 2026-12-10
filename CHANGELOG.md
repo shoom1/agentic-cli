@@ -591,12 +591,14 @@ the start of the entry's title.
   approver.", `NO_BACKGROUND_APPROVER`); an approver whose `ready` raises
   denies that call like any prompt that failed, and one set while a request
   queued behind another prompt is asked, never waited for inside the lock.
-  The CLI is the approver of every manager it publishes (`WorkflowController.set_background_input`,
+  The CLI is the approver of every manager it publishes
+  (`WorkflowController.set_background_input`,
   `agentic_cli.cli.background_input`): the dialog shows at once when the
-  run's conversation is open, no turn runs and the input line is empty,
-  else when the turn ends (the conversation's turn lock is let go:
-  `ConversationCore.turn_lock` is a `TurnLock`, with `on_release(callback)`),
-  once a line you typed is sent or a command ran, or at the next tick of the
+  run's conversation is open, no turn or command runs (`/settings`' dialog,
+  the `/resume` picker) and the input line is empty, else when the turn ends
+  (the conversation's turn lock is let go: `ConversationCore.turn_lock` is a
+  `TurnLock`, with `on_release(callback)`), once a line you typed or a
+  command has been handled, or at the next tick of the
   status bar's job monitor (`JobMonitor(each_tick=)`); while one such dialog
   shows, the main agent is told nothing (a run that ends meanwhile is told
   when it closes, and the next waiting request is asked); in the view of the
@@ -644,10 +646,11 @@ the start of the entry's title.
   run's end waits untold (`RunRecord.told`: None for a blocking run, False
   once a background run ended, True once told; kept with the records, read
   as None from records written before it), and the CLI tells the main agent
-  as soon as the conversation is open and idle (no turn running, no
-  sub-agent's view open, the input line empty), also while the app waits at
-  the prompt, else when the running turn ends, when a conversation is opened
-  and on `/back`, whatever `job_auto_resume` says. One notice turn names
+  as soon as the conversation is open and idle (no turn or command running,
+  no sub-agent's view open, the input line empty), also while the app waits
+  at the prompt, else when the running turn or the command ends, when a
+  conversation is opened and on `/back`, whatever `job_auto_resume` says.
+  One notice turn names
   every run that ended untold: "[Automatic sub-agent notification — not
   written by the user]", then "A sub-agent you started in the background has
   finished. Tell the user what it means." (several: "Sub-agents you started

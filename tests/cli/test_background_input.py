@@ -162,6 +162,36 @@ class TestWhenItIsAsked:
 
         assert shown == [False]
 
+    async def test_a_command_that_runs_meanwhile_holds_it_until_it_ends(self, make_crew, project):
+        """A command holds no turn lock (``/settings``' dialog, open): the
+        request waits, its run ``input_required``, until the command ends."""
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+        on_screen = asyncio.Event()
+        closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def show_dialog(dialog):
+            on_screen.set()
+            return await closed  # None: Cancel
+
+        app.session.show_dialog.side_effect = show_dialog
+
+        async with app._background_input.running():
+            command = asyncio.create_task(app.process_input("/settings"))
+            await asyncio.wait_for(on_screen.wait(), 10)
+            HELD["go"].set()
+            await until(lambda: bool(shown) or app._background_input.waiting == 1)
+            app._background_input.wake()  # a tick
+            assert shown == []  # not asked under the command
+            assert crew.records()[0].status == RUN_INPUT_REQUIRED
+
+            closed.set_result(None)
+            await asyncio.wait_for(command, 10)
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+        assert (project / "x.txt").read_text() == "42"
+
     async def test_not_before_the_prompt_runs(self, make_crew, project):
         crew, app = await started_and_held(make_crew)
         shown = shown_while(app)
