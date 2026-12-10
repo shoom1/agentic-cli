@@ -287,6 +287,14 @@ def _unregistered_name(tool: Any) -> str | None:
     return _tool_name(tool) if callable(tool) or is_tool_object else None
 
 
+def _require_notices(manager: Any, entry: str) -> None:
+    """Raise ``NotImplementedError`` unless ``manager``'s backend delivers notices (``_deliver_notice``)."""
+    if type(manager)._deliver_notice is BaseWorkflowManager._deliver_notice:
+        raise NotImplementedError(
+            f"{type(manager).__name__} cannot tell its root agent a notice ({entry})."
+        )
+
+
 class BaseWorkflowManager(ABC):
     """Abstract base class for workflow managers.
 
@@ -1467,18 +1475,11 @@ class BaseWorkflowManager(ABC):
                 ``_deliver_notice``), raised as iteration starts, before any
                 turn.
         """
-        self._require_notices("tell_root")
+        _require_notices(self, "tell_root")
         async with self._turn(session_id, user_id) as ref:
             async with self._delivering(text, ref) as events:
                 async for event in events:
                     yield event
-
-    def _require_notices(self, entry: str) -> None:
-        """Raise ``NotImplementedError`` unless the backend delivers notices (``_deliver_notice``)."""
-        if type(self)._deliver_notice is BaseWorkflowManager._deliver_notice:
-            raise NotImplementedError(
-                f"{type(self).__name__} cannot tell its root agent a notice ({entry})."
-            )
 
     @contextlib.asynccontextmanager
     async def _delivering(
@@ -1525,7 +1526,7 @@ class BaseWorkflowManager(ABC):
                 ``_deliver_notice``), raised as iteration starts, before any
                 turn.
         """
-        self._require_notices("tell_background")
+        _require_notices(self, "tell_background")
         if not self.untold_background(session_id, user_id):
             return
         async with self._turn(session_id, user_id) as ref:

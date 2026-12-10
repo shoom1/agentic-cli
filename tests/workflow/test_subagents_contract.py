@@ -9888,10 +9888,10 @@ class TestTheBackgroundNoticeAcrossARestart:
         await first.manager._agent_records_written(first.conversation)
         data = await first.manager._load_agent_records(first.conversation)
         data["runs"][0]["cancelled_by"] = "nobody"
-        await first.manager._save_agent_records(first.conversation, data)
-        await first.manager.cleanup()
+        await first.manager.cleanup()  # its release writes the records too: tamper after it
         second = make_crew(background_team(), store="sqlite", coordinator=[says("[never asked]")])
         await second.manager.initialize_services()
+        await second.manager._save_agent_records(second.conversation, data)
 
         with capture_logs() as logs:
             await second.manager.load_session(SESSION, user_id=USER)
