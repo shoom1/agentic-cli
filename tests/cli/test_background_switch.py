@@ -240,18 +240,20 @@ class TestDeletingAKeptConversation:
         app._hold(SESSION)
         await app.start_new_session(crew.backend)
         assert held_elsewhere(app, SESSION) == os.getpid()  # kept, its run working
-        at_delete: list[str] = []
-        delete = crew.manager.delete_session
+        stopped: list[list[str]] = []
+        interrupt = crew.manager.interrupt_background
 
-        async def delete_session(session_id, *args, **kwargs):
-            at_delete.extend(r.status for r in crew.records())
-            return await delete(session_id, *args, **kwargs)
+        async def interrupt_background(**kwargs):
+            interrupted = await interrupt(**kwargs)
+            stopped.append([r.status for r in crew.records()])
+            return interrupted
 
-        crew.manager.delete_session = delete_session
+        crew.manager.interrupt_background = interrupt_background
 
         await app.process_input(f"/sessions --delete={SESSION}")
 
-        assert at_delete == [RUN_INTERRUPTED]  # stopped before it was deleted
+        # Stopped once, by the manager's delete, before it deleted anything.
+        assert stopped == [[RUN_INTERRUPTED]]
         assert not crew.background()
         assert said(app.session, "add_success") == [f"Session '{SESSION}' deleted."]
         assert held_elsewhere(app, SESSION) is None  # not kept again after the delete

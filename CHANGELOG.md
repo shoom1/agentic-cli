@@ -617,10 +617,12 @@ the start of the entry's title.
   (`ConversationLock.keep`, `kept`, `let_go`, `close`) until its last
   background run ends (at exit, until the release has written their
   records), so no other process opens it while they write to it;
-  `/sessions --delete` of such a conversation interrupts its background runs
-  first; `/resume` back to it takes that hold again, and its runs' notices are told there. On the memory store, which
-  keeps one conversation, `/new` stops the left conversation's background
-  runs (`interrupted`) before it drops it, and says so once: "Stopped 1
+  deleting a conversation interrupts its background runs first (the
+  manager's `delete_session`, so `/sessions --delete` too), so none writes
+  into what is deleted; `/resume` back to it takes that hold again, and its
+  runs' notices are told there. On the memory store, which keeps one
+  conversation, `/new` stops the left conversation's background runs
+  (`interrupted`) before it drops it, and says so once: "Stopped 1
   background sub-agent of the conversation you left: the memory store keeps
   one conversation." ("Stopped 2 background sub-agents ..."). New
   (provisional): the manager's `interrupt_background(*, session_id=None,

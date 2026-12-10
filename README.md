@@ -1856,7 +1856,8 @@ uninitialized, takes what the backend holds, closes the services, then closes
 the rest in one task of its own, in a fixed order, awaited under a shield:
 Ctrl+C during a model switch stops only the wait, and nothing is left open.
 The release (and the hand-over of services to another backend's manager) first
-ends the sub-agent runs working in the background `interrupted`. A
+ends the sub-agent runs working in the background `interrupted`, and
+`delete_session` its conversation's, before it deletes anything. A
 model switch (`reinitialize(preserve_sessions=True)`) keeps the conversation's
 session store and services, also when it fails. A backend of your own
 implements `backend_type`, `_get_state_tools`, `_do_initialize` (its build)

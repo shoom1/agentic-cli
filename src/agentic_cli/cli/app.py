@@ -1851,7 +1851,8 @@ class BaseCLIApp:
         ``delete_session`` deletes it; on another, that backend's reader
         does. Nothing is held here: hold it first (``conversation_held``),
         so no other process has it open (``/sessions --delete`` does). The
-        running workflow's background runs of it are interrupted first.
+        running workflow's ``delete_session`` interrupts its background runs
+        first.
 
         Args:
             session_id: The conversation.
@@ -1865,14 +1866,7 @@ class BaseCLIApp:
                 is not installed, or no reader reads them).
             Exception: What the backend's delete raises.
         """
-        controller = self._workflow_controller
-        backend = backend or controller.backend
-        # A background run of it still writes its records and transcripts:
-        # they are interrupted first, so nothing is written into what is deleted.
-        stop = getattr(controller.workflow if controller.is_ready else None,
-                       "interrupt_background", None)
-        if stop is not None and backend == controller.backend:
-            await stop(session_id=session_id)
+        backend = backend or self._workflow_controller.backend
         async with self._stored(only=backend) as stored:
             return await stored.delete(session_id, backend)
 

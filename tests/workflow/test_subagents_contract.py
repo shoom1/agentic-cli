@@ -9464,6 +9464,40 @@ class TestAHandOverEndsBackgroundRunsFirst:
         ]
         assert not crew.background()
 
+
+class TestADeleteEndsBackgroundRunsFirst:
+    """Spec 7.1: deleting a conversation removes its records and every
+    instance's transcript. Its background runs end ``interrupted`` first, so
+    none writes into what is deleted (a transcript made again, records kept
+    again) or fails on it."""
+
+    async def test_nothing_is_left_and_the_run_ended_interrupted(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("X is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        ended: list[tuple[str | None, str]] = []
+        crew.manager.on_background_end(lambda conversation, ref: ended.append(
+            (ref.run, next(r.status for r in crew.records() if r.ref.run == ref.run))
+        ))
+
+        with capture_logs() as logs:
+            deleted = await asyncio.wait_for(
+                crew.manager.delete_session(SESSION, user_id=USER), 10
+            )
+            HELD["go"].set()  # a run still working goes on from here
+            await until(lambda: not crew.background())
+
+        assert deleted is True
+        assert ended == [("researcher-1#1", RUN_INTERRUPTED)]
+        assert await transcripts(crew) == []
+        assert await crew.manager._load_agent_records(crew.conversation) is None
+        assert (crew.records(), crew.instances()) == ([], [])
+        assert [log["event"] for log in logs if log["log_level"] in ("warning", "error")] == []
+
     async def test_a_cancelled_hand_over_still_stops_a_run_that_outlives_the_wait(
         self, make_crew, monkeypatch
     ):

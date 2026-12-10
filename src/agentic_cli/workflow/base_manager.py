@@ -903,9 +903,10 @@ class BaseWorkflowManager(ABC):
         """End the conversation's background runs ``interrupted`` (provisional).
 
         What a release does for every conversation's, here for one: the CLI's
-        ``/new`` on the memory store, which keeps no conversation it leaves.
-        Their records are written before it returns. Waits up to ``wait``
-        seconds for the runs to end.
+        ``/new`` on the memory store, which keeps no conversation it leaves,
+        and ``delete_session``, before anything is deleted. Their records are
+        written before it returns. Waits up to ``wait`` seconds for the runs
+        to end.
 
         Returns:
             The runs it interrupted, in the order they started; none when no
@@ -1143,7 +1144,10 @@ class BaseWorkflowManager(ABC):
     async def _deleting(self, conversation: SessionRef) -> AsyncGenerator[None, None]:
         """The block deletes ``conversation`` from the store; this manager then forgets it.
 
-        Before the block, nothing more of its records is written (a write
+        Before the block, its background runs end ``interrupted``
+        (``interrupt_background``, waiting up to ``BACKGROUND_RELEASE_WAIT``),
+        so none writes its transcript or its records into what is deleted, or
+        fails on it; then nothing more of its records is written (a write
         under way is waited for, so none lands after the delete, and a change
         made during it, by a run still going, writes nothing: the
         conversation is unmarked until the block ends; a block that raises
@@ -1156,6 +1160,11 @@ class BaseWorkflowManager(ABC):
         numbering (``Delegations``), so
         a conversation of the same id starts as a new one.
         """
+        await self.interrupt_background(
+            session_id=conversation.session_id,
+            user_id=conversation.user_id,
+            wait=BACKGROUND_RELEASE_WAIT,
+        )
         writer = self.__dict__.get("_records_writer")
         was_loaded = conversation in self._agents_loaded
         self._agents_loaded.discard(conversation)
