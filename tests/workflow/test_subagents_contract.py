@@ -8846,3 +8846,91 @@ class TestTheBackgroundPool:
             ("middle-1", "w1"), ("checker-1", "k1"),
         ]
         assert (crew.background_slots().free, crew.background_slots().waiting) == (1, 0)
+
+
+class TestAReleaseInterruptsBackgroundRuns:
+    """Review Focus 4 and spec 10.1: a release (cleanup, a model switch's
+    ``reinitialize``) first ends each background run ``interrupted``, before
+    anything is detached: its records are written, and nothing fails on a
+    detached session service."""
+
+    def test_the_wait(self):
+        from agentic_cli.workflow.base_manager import BACKGROUND_RELEASE_WAIT
+
+        assert BACKGROUND_RELEASE_WAIT == 5.0
+
+    async def test_cleanup_ends_it_interrupted_and_stores_it_so(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        with capture_logs() as logs:
+            await asyncio.wait_for(crew.manager.cleanup(), 10)
+
+        (record,) = crew.records()
+        assert (record.status, record.error, record.cancelled_by) == (
+            RUN_INTERRUPTED, INTERRUPTED_ERROR, None,
+        )
+        assert crew.instances() == [("researcher-1", INSTANCE_IDLE)]
+        assert not crew.background()
+        assert [log["event"] for log in logs if log["log_level"] in ("warning", "error")] == []
+        again = make_crew(background_team(), store="sqlite")
+        await again.manager.initialize_services()
+        stored = await again.manager._load_agent_records(again.conversation)
+        assert records_kept(stored) == [("researcher-1#1", RUN_INTERRUPTED)]
+
+    async def test_a_model_switch_ends_it_interrupted_first(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Hello again.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        with capture_logs() as logs:
+            await asyncio.wait_for(
+                crew.manager.reinitialize(model="claude-haiku-4-5", preserve_sessions=True), 10
+            )
+            await crew.manager._agent_records_written(crew.conversation)
+
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_INTERRUPTED),
+        ]
+        stored = await crew.manager._load_agent_records(crew.conversation)
+        assert records_kept(stored) == [("researcher-1#1", RUN_INTERRUPTED)]
+        assert [log["event"] for log in logs if log["log_level"] in ("warning", "error")] == []
+        assert texts_of(await asyncio.wait_for(crew.turn("Again."), 10)) == ["Hello again."]
+
+    async def test_a_hand_over_ends_it_interrupted_as_the_old_manager_is_released(
+        self, make_crew
+    ):
+        """A switch of backend lends the run's services to a new manager, gives
+        them to it, then releases the old one (``WorkflowController.switch_backend``):
+        that release ends the old manager's background runs."""
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        new = make_crew(background_team(), store="sqlite")
+        loan = crew.manager.lend_services()
+        await new.manager.initialize_services(services=loan)
+        await crew.manager.give_services(loan)
+
+        with capture_logs() as logs:
+            await asyncio.wait_for(crew.manager.cleanup(), 10)
+
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_INTERRUPTED),
+        ]
+        assert [log["event"] for log in logs if log["log_level"] in ("warning", "error")] == []
+        stored = await new.manager._load_agent_records(new.conversation)
+        assert records_kept(stored) == [("researcher-1#1", RUN_INTERRUPTED)]

@@ -817,6 +817,37 @@ class Delegations:
         (``background_end_callback_failed``) and changes nothing."""
         self._on_background_end = callback
 
+    async def interrupt_background(
+        self, conversation: SessionRef | None = None, *, wait: float
+    ) -> list[RunRef]:
+        """End every background run (of ``conversation``, or of all) ``interrupted``.
+
+        What a release does first (``BaseWorkflowManager._release_resources``):
+        no one stopped them, so they are not ``cancelled``. Each run's own
+        task is cancelled, as a turn's cancel stops a blocking run (its
+        hook stops, and the runs under it end with it), its owner records
+        the end, and this waits up to ``wait`` seconds for every owner. A
+        run still going then is logged (``background_run_outlived_release``)
+        and its task cancelled once more; this does not wait for it again.
+
+        Returns:
+            The runs it interrupted, in the order they started.
+        """
+        chosen = [
+            entry for (owner, _), entry in self._background.items()
+            if conversation is None or owner == conversation
+        ]
+        if not chosen:
+            return []
+        for entry in chosen:
+            entry.inner.cancel()
+        _, pending = await asyncio.wait([entry.owner for entry in chosen], timeout=wait)
+        for entry in chosen:
+            if entry.owner in pending:
+                logger.warning("background_run_outlived_release", run=entry.ref.run, wait=wait)
+                entry.inner.cancel()
+        return [entry.ref for entry in chosen]
+
     @property
     def types(self) -> Mapping[str, AgentConfig]:
         """Every agent type, by name, in config order (read-only): what ``start`` starts."""

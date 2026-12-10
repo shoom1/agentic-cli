@@ -157,6 +157,10 @@ _CLOSING: set[asyncio.Future] = set()
 #: seconds: a store that hangs holds the rest of the release no longer.
 RECORDS_RELEASE_WAIT = 10.0
 
+#: How long a release waits for the background runs it interrupts, in seconds:
+#: one still going is logged and its task cancelled again.
+BACKGROUND_RELEASE_WAIT = 5.0
+
 
 class _UserRun:
     """A run the user started (``run_instance``, ``start_instance``), while its
@@ -3198,11 +3202,14 @@ class BaseWorkflowManager(ABC):
         it, and a backend takes part through two hooks rather than an
         override. In order:
 
-        0. A release that detaches the store first waits for the sub-agent
+        0. The background sub-agent runs end ``interrupted`` first, while
+           what they run on is attached, up to ``BACKGROUND_RELEASE_WAIT``:
+           no one stopped them, and their ends are written with the records.
+           Then a release that detaches the store waits for the sub-agent
            records still being written, up to ``RECORDS_RELEASE_WAIT``, and
            abandons what the store does not answer (``RecordsWriter``). A
-           cancel in that wait detaches and starts the closers all the same,
-           then raises at once, the closers finishing in their task.
+           cancel in either wait detaches and starts the closers all the
+           same, then raises at once, the closers finishing in their task.
         1. The base's state, at once: ``is_initialized`` False, the context
            budgets and the memory index snapshots dropped, the catalog
            detached.
@@ -3270,17 +3277,37 @@ class BaseWorkflowManager(ABC):
         # A cancel here stops only the wait: the writes still running are
         # abandoned and the release goes on, then re-raises it.
         cancelled: asyncio.CancelledError | None = None
-        writer = self.__dict__.get("_records_writer")
-        if writer is not None and not keep_store:
-            flushing = asyncio.ensure_future(
-                writer.flush_all(timeout=RECORDS_RELEASE_WAIT)
+        # The background runs end first (``interrupted``: no one stopped
+        # them, and they can be continued), so their ends are in the records
+        # the flush below writes.
+        delegations = self.__dict__.get("_delegations_made")
+        if delegations is not None:
+            interrupting = asyncio.ensure_future(
+                delegations.interrupt_background(wait=BACKGROUND_RELEASE_WAIT)
             )
             try:
-                await asyncio.shield(flushing)
+                interrupted = await asyncio.shield(interrupting)
             except asyncio.CancelledError as error:
                 cancelled = error
-                flushing.cancel()
+            else:
+                if interrupted:
+                    logger.info(
+                        "background_runs_interrupted", runs=[ref.run for ref in interrupted]
+                    )
+        writer = self.__dict__.get("_records_writer")
+        if writer is not None and not keep_store:
+            if cancelled is not None:
                 writer.abandon()
+            else:
+                flushing = asyncio.ensure_future(
+                    writer.flush_all(timeout=RECORDS_RELEASE_WAIT)
+                )
+                try:
+                    await asyncio.shield(flushing)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+                    flushing.cancel()
+                    writer.abandon()
 
         self._initialized = False
         self._budgets = {}

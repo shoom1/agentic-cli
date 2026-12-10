@@ -4131,6 +4131,108 @@ class TestTheBackgroundPool:
         assert made.background_slots(CONVERSATION) is not pool
 
 
+OTHER_CONVERSATION = SessionRef("app", "u", "s2")
+
+
+class TestInterruptingBackgroundRuns:
+    """``interrupt_background``: what a release does first. Each background
+    run ends ``interrupted`` (no one stopped it: not ``cancelled``), through
+    its own task's cancel, and the wait is bounded."""
+
+    async def test_each_ends_interrupted_and_its_slot_comes_back(self):
+        hook = Holding()
+        runs = AgentRuns()
+        made = delegations(
+            hook, runs=runs, types=IN_BACKGROUND, policy=SubAgentPolicy(max_background=1)
+        )
+        turn = Turn(lambda: asyncio.gather(
+            made.delegate(request(call_id="c1")), made.delegate(request(call_id="c2")),
+        ))
+        await asyncio.wait_for(turn.task, 5)
+        await until(lambda: hook.working == ["researcher-1"])
+
+        with no_blocking_calls():
+            interrupted = await made.interrupt_background(CONVERSATION, wait=5)
+
+        assert [ref.run for ref in interrupted] == ["researcher-1#1", "researcher-2#1"]
+        assert [(r.status, r.error, r.cancelled_by) for r in runs.records(CONVERSATION)] == [
+            (RUN_INTERRUPTED, INTERRUPTED_ERROR, None),
+        ] * 2
+        assert hook.working == ["researcher-1"]  # the queued one never started
+        assert kept(made, "researcher-1#1")[-1] == ("researcher-1", RUN_INTERRUPTED)
+        assert made.background_tree(CONVERSATION) == frozenset()
+        pool = made.background_slots(CONVERSATION)
+        assert (pool.free, pool.waiting) == (1, 0)
+
+    async def test_right_after_its_start(self):
+        hook = Holding()
+        runs = AgentRuns()
+        made = delegations(hook, runs=runs, types=IN_BACKGROUND)
+
+        async def start_and_interrupt() -> list[RunRef]:
+            await made.delegate(request())
+            return await made.interrupt_background(wait=5)
+
+        turn = Turn(start_and_interrupt)
+        await asyncio.wait_for(turn.task, 5)
+
+        assert [ref.run for ref in turn.result] == ["researcher-1#1"]
+        assert hook.working == []
+        assert [r.status for r in runs.records(CONVERSATION)] == [RUN_INTERRUPTED]
+        assert made.background_slots(CONVERSATION).free == 4
+
+    async def test_only_its_conversations(self):
+        hook = Holding()
+        runs = AgentRuns()
+        made = delegations(hook, runs=runs, types=IN_BACKGROUND)
+        turn = Turn(lambda: asyncio.gather(
+            made.start(start_request(started_by="agent:root")),
+            made.start(start_request(started_by="agent:root", conversation=OTHER_CONVERSATION)),
+        ))
+        await asyncio.wait_for(turn.task, 5)
+
+        interrupted = await made.interrupt_background(OTHER_CONVERSATION, wait=5)
+
+        assert [ref.run for ref in interrupted] == ["researcher-1#1"]
+        assert [r.status for r in runs.records(OTHER_CONVERSATION)] == [RUN_INTERRUPTED]
+        assert [r.status for r in runs.records(CONVERSATION)] == [RUN_RUNNING]
+        hook.go["researcher-1"].set()
+        await until(lambda: not made.background_tree(CONVERSATION))
+        assert [r.status for r in runs.records(CONVERSATION)] == [RUN_COMPLETED]
+
+    async def test_none_working_is_nothing(self):
+        assert await delegations(answering()[0]).interrupt_background(wait=5) == []
+
+    async def test_one_that_outlives_the_wait_is_logged_and_cancelled_again(self):
+        from structlog.testing import capture_logs
+
+        took_one = asyncio.Event()
+
+        async def hook(run: AgentRun) -> RunAnswer:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                took_one.set()
+                await asyncio.Event().wait()  # takes one cancel and goes on
+            return RunAnswer(text="never")
+
+        runs = AgentRuns()
+        made = delegations(hook, runs=runs, types=IN_BACKGROUND)
+        turn = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(turn.task, 5)
+        await asyncio.sleep(0)
+
+        with capture_logs() as logs:
+            interrupted = await made.interrupt_background(wait=0.05)
+
+        assert took_one.is_set()
+        assert [ref.run for ref in interrupted] == ["researcher-1#1"]
+        assert [(log["run"], log["wait"]) for log in logs
+                if log["event"] == "background_run_outlived_release"] == [("researcher-1#1", 0.05)]
+        await until(lambda: not made.background_tree(CONVERSATION))
+        assert [r.status for r in runs.records(CONVERSATION)] == [RUN_INTERRUPTED]
+
+
 class TestTheOffersWarning:
     """``task_offer`` warns of a type without a description only when asked
     (a build asks, a per-request offer does not)."""
