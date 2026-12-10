@@ -35,6 +35,7 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from agentic_cli.cli.agents_segment import agents_segment
+from agentic_cli.cli.background_notices import untold_of
 from agentic_cli.cli.waiting_jobs import KeptElsewhere, opens_anywhere, waiting_here
 from agentic_cli.logging import Loggers
 
@@ -242,10 +243,8 @@ class JobMonitor:
 
     def _untold(self) -> list[Any]:
         """The current conversation's background sub-agents that ended untold."""
-        workflow, ref = self._workflow_and_conversation()
-        if workflow is None:
-            return []
-        return list(workflow.untold_background(ref.session_id, ref.user_id))
+        user, session = self._conversation() if self._conversation is not None else (None, None)
+        return untold_of(self._controller, session, user)
 
     def _agents(self) -> str | None:
         """The agents segment of the current conversation (``agents_segment``)."""

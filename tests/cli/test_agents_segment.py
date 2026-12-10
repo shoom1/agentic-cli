@@ -30,7 +30,12 @@ from agentic_cli.workflow.agents import (
     RunRecord,
 )
 from agentic_cli.workflow.sessions import RunRef
-from tests.cli.test_background_notices import app_on, quiet_app, started_and_held  # noqa: F401
+from tests.cli.test_background_notices import (  # noqa: F401
+    app_on,
+    quiet_app,
+    said,
+    started_and_held,
+)
 from tests.workflow.test_subagents_contract import (  # noqa: F401 - fixtures
     HELD,
     backend,
@@ -184,3 +189,5 @@ class TestOnTheStatusBar:
         assert app._workflow_controller.agents_status_segment is None
         assert app._workflow_controller.jobs_status_segment is None
         assert "agents:" not in status(app)
+        assert not any(line.startswith("↻") for line in said(app.session, "add_message"))
+        assert crew.requests("coordinator") == 2

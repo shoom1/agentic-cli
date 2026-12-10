@@ -14,8 +14,10 @@ conversation is opened (``/resume``) and on ``/back`` (``tell``); and, in a
 task of its own, while the app waits at the prompt, as a background run ends
 (the manager's ``on_background_end``, which the controller installs on every
 manager it publishes), when the startup resume is done, and at the job
-monitor's tick, which also finds the runs whose turn could not start before
-(``due``). The prompt stays open meanwhile, as for a view's run: a line typed
+monitor's tick, which finds the runs that ended while the app was not idle
+(``due``). A notice whose turn could not start is not tried by the tick: it
+is tried after the next turn the user types (``tell``). The prompt stays open
+meanwhile, as for a view's run: a line typed
 then waits for the turn lock, and Ctrl+C stops the notice turn through a
 binding of the session's own (``bind_ctrl_c``), active only while it runs.
 Its runs were marked told as its turn started: they are not told again.
@@ -58,16 +60,22 @@ def input_line(session: Any) -> str:
     return text if isinstance(text, str) else ""
 
 
-def untold(app: Any) -> list["RunRecord"]:
-    """The background runs of the app's conversation that ended untold, in
-    end order: none when no workflow is ready, or it keeps none."""
-    controller = app._workflow_controller
+def untold_of(controller: Any, session_id: str | None, user_id: str | None) -> list["RunRecord"]:
+    """The background runs of the conversation (``session_id``, ``user_id``)
+    that ended untold, in end order: the one rule every caller reads them by
+    (the schedule, the delivery, the startup line, the status bar's ``↻N``).
+    None when no workflow is ready or it keeps none."""
     if not controller.is_ready:
         return []
-    untold_of = getattr(controller.workflow, "untold_background", None)
-    if untold_of is None:
+    of_workflow = getattr(controller.workflow, "untold_background", None)
+    if of_workflow is None:
         return []
-    return list(untold_of(app._session_id, app.settings.default_user))
+    return list(of_workflow(session_id, user_id))
+
+
+def untold(app: Any) -> list["RunRecord"]:
+    """The background runs of the app's open conversation that ended untold."""
+    return untold_of(app._workflow_controller, app._session_id, app.settings.default_user)
 
 
 class BackgroundNotices:
@@ -148,7 +156,12 @@ class BackgroundNotices:
         if self.telling:
             self._again = True
             return
-        if not self.idle() or not untold(self._app):
+        if not self.idle():
+            return
+        waiting = untold(self._app)
+        if not waiting or self._app._conversation.background_stuck(
+            frozenset(record.ref.run or "" for record in waiting)
+        ):
             return
         assert self._context is not None
         self._task = asyncio.get_running_loop().create_task(
@@ -157,7 +170,10 @@ class BackgroundNotices:
 
     async def _try(self) -> None:
         """``tell``, once more for each due that came meanwhile. A failure is
-        the log's: the turn said its own."""
+        the log's: the turn said its own.
+
+        ``tell`` itself goes on while runs ended during a notice; the extra
+        round covers a ``tell`` that ended on an unexpected exception."""
         while True:
             self._again = False
             try:

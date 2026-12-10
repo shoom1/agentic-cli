@@ -614,8 +614,10 @@ the start of the entry's title.
   `background_notice`, `record_envelope`, `BACKGROUND_NOTICE_HEADER`,
   `BACKGROUND_NOTICE_ASK`, `BACKGROUND_NOTICE_ASK_SEVERAL` and
   `INTERRUPTED_AT_CLOSE`, `ConversationCore.deliver_background`,
-  `MessageProcessor.process_background`, `WorkflowController.on_background_end`
-  and `agentic_cli.cli.background_notices`.
+  `MessageProcessor.process_background`, `BACKGROUND_TELLING` and
+  `BACKGROUND_TELLING_ONE` (in `agentic_cli.cli.message_processor`),
+  `WorkflowController.on_background_end`, `JobMonitor`'s `tell_background=`
+  keyword and `show_agents()`, and `agentic_cli.cli.background_notices`.
 - **The status bar's agents segment.** While runs of the open
   conversation's background trees (each background run and every run under
   it) work, the status bar says so after the jobs segment, in the main

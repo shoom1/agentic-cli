@@ -417,6 +417,42 @@ def _blocked_init_workflow():
     return wf, started, release
 
 
+class TestTheBackgroundEndCallback:
+    """The app's one background-end callback reaches every manager the
+    controller publishes: the one live when it is set, and a replacement a
+    switch of backend publishes."""
+
+    def _controller(self):
+        return WorkflowController(
+            [AgentConfig(name="test", prompt="Test")], _make_settings()
+        )
+
+    def test_a_manager_already_published_is_given_it(self):
+        controller = self._controller()
+        live = _FakeADKWorkflow()
+        controller._workflow = live
+        callback = MagicMock()
+
+        controller.on_background_end(callback)
+
+        live.on_background_end.assert_called_once_with(callback)
+
+    async def test_the_manager_a_backend_switch_publishes_is_given_it(self):
+        controller = self._controller()
+        controller._workflow = _FakeADKWorkflow()
+        callback = MagicMock()
+        controller.on_background_end(callback)
+        new = _FakeLangGraphWorkflow()
+
+        with patch(
+            "agentic_cli.cli.workflow_controller.create_workflow_manager_from_settings",
+            return_value=new,
+        ):
+            await controller.switch_backend("langgraph")
+
+        new.on_background_end.assert_called_once_with(callback)
+
+
 class TestControllerLifecycle:
     """is_ready / ensure_initialized must reflect completed service init."""
 

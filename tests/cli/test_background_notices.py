@@ -13,6 +13,7 @@ the input line holds text, and never gated by ``job_auto_resume``.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from types import SimpleNamespace
 
 import pytest
@@ -27,8 +28,10 @@ from agentic_cli.cli.message_processor import (
     BACKGROUND_TELLING_ONE,
     CANCELLED_LINE,
 )
+from agentic_cli.cli.conversation import Hold, SwitchParts
 from agentic_cli.workflow.agents import RUN_COMPLETED
 from agentic_cli.workflow.agents.envelope import BACKGROUND_NOTICE_HEADER
+from agentic_cli.workflow.sessions import get_active_turn
 from tests.cli.dialog_fakes import autospec_session, opening_boxes
 from tests.loop_guard import no_blocking_calls
 from tests.workflow.test_subagents_contract import (  # noqa: F401 - fixtures
@@ -125,6 +128,24 @@ class TestWhileTheAppWaits:
         assert crew.last_message("coordinator").startswith(BACKGROUND_NOTICE_HEADER)
         assert app._conversation.turned is True
 
+    async def test_it_runs_in_the_apps_context_not_the_runs(self, make_crew):
+        crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
+        seen: list[object] = []
+        tell = app._background_notices.tell
+
+        async def spying() -> int:
+            seen.append(get_active_turn())  # a background run's context holds its turn
+            return await tell()
+
+        app._background_notices.tell = spying
+
+        async with app._background_notices.running():
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].told)
+            await asyncio.wait_for(app._background_notices.settled(), 10)
+
+        assert seen == [None]
+
     async def test_not_while_the_input_line_holds_text(self, make_crew):
         crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
         app.session.default_buffer.text = "half a line"
@@ -180,6 +201,48 @@ class TestWhileTheAppWaits:
         assert [r.told for r in crew.records()] == [True]  # marked as its turn started
         assert runs_on_ctrl_c().__name__ == "cancel"
 
+    async def test_leaving_the_prompt_stops_a_notice_turn(self, make_crew):
+        crew, app = await started_and_held(
+            make_crew, team=[agent("coordinator", sub_agents=("researcher",),
+                                   tools=(contract_block,)), background_team()[1]],
+            coordinator=[calls(use("contract_block", "n1")), says("[never asked]")],
+        )
+
+        async def leave_the_prompt() -> None:
+            async with app._background_notices.running():
+                HELD["go"].set()
+                await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+                assert app._background_notices.telling
+
+        try:
+            await asyncio.wait_for(leave_the_prompt(), 10)
+        finally:
+            for task in asyncio.all_tasks():  # a notice left running must not outlive the test
+                if task.get_name() == "background notice":
+                    task.cancel()
+
+        assert not app._background_notices.telling
+        assert said(app.session, "add_message")[-1] == CANCELLED_LINE
+
+    async def test_a_view_waits_for_a_notice_turn_to_settle(self, make_crew):
+        crew, app = await started_and_held(
+            make_crew, team=[agent("coordinator", sub_agents=("researcher",),
+                                   tools=(contract_block,)), background_team()[1]],
+            coordinator=[calls(use("contract_block", "n1")), says("[never asked]")],
+        )
+
+        async with app._background_notices.running():
+            HELD["go"].set()
+            await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+            opening = asyncio.create_task(app.process_input("/agent researcher-1"))
+            done, _ = await asyncio.wait({opening}, timeout=0.3)
+            assert not done and app.agent_view is None  # waiting for the notice turn
+
+            app._background_notices.stop()
+            await asyncio.wait_for(opening, 10)
+
+        assert app.agent_view is not None
+
     async def test_it_blocks_no_event_loop(self, make_crew):
         crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
 
@@ -202,7 +265,8 @@ class TestAfterATurn:
 
         async with app._background_notices.running():
             await app.process_input("Let it go.")
-            assert not app._background_notices.telling  # told in the turn's handler
+            # Told in the turn's handler: no task of its own was ever made.
+            assert app._background_notices._task is None
 
         assert said(app.session, "add_response")[-3:] == [
             "Started it.", "Let it go.", "X is 42, it says.",
@@ -283,6 +347,19 @@ class TestWhenTheConversationOpens:
 
         assert said(app.session, "add_message")[-1] == ENDED_UNTOLD_ONE
 
+    async def test_the_startup_tells_them_once_the_turn_lock_is_let_go(self, make_crew):
+        crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        app.session.app = SimpleNamespace(is_running=True)
+
+        async with app._background_notices.running():
+            await app._open_on_startup()  # no tick runs here: its own due() starts it
+            await asyncio.wait_for(app._background_notices.settled(), 10)
+
+        assert [r.told for r in crew.records()] == [True]
+        assert said(app.session, "add_response")[-1] == "Noted."
+
     async def test_an_opened_conversation_tells_them(self, make_crew):
         crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
         HELD["go"].set()
@@ -311,6 +388,86 @@ class TestANoticeThatCannotStart:
         assert said(app.session, "add_error") == ["Workflow error: the store is gone"]
         assert [r.told for r in crew.records()] == [False]
         assert crew.requests("coordinator") == 2
+
+
+    async def test_a_user_turn_clears_it_and_the_next_tell_tries_again(self, make_crew, monkeypatch):
+        crew, app = await started_and_held(
+            make_crew, coordinator=[says("Hi."), says("Noted.")]
+        )
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        real = crew.manager.load_agents
+        calls_made: list[int] = []
+
+        async def once_unreadable(conversation):
+            calls_made.append(1)
+            if len(calls_made) == 1:
+                raise OSError("the store is gone")
+            await real(conversation)
+
+        monkeypatch.setattr(crew.manager, "load_agents", once_unreadable)
+        assert await app._background_notices.tell() == 0
+        assert [r.told for r in crew.records()] == [False]
+
+        await app.process_input("Hello")  # a user turn, then the after-turn tell
+
+        assert said(app.session, "add_response")[-2:] == ["Hi.", "Noted."]
+        assert [r.told for r in crew.records()] == [True]
+
+    async def test_the_tick_makes_no_task_for_a_stuck_set(self, make_crew, monkeypatch):
+        crew, app = await started_and_held(make_crew, coordinator=[says("[never asked]")])
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+        async def unreadable(conversation):
+            raise OSError("the store is gone")
+
+        monkeypatch.setattr(crew.manager, "load_agents", unreadable)
+        assert await app._background_notices.tell() == 0
+
+        async with app._background_notices.running():
+            app._background_notices.due()  # the tick
+
+        assert app._background_notices._task is None
+
+    async def test_a_switch_forgets_it(self, make_crew, monkeypatch):
+        crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        real = crew.manager.load_agents
+        failing = [True]
+
+        async def unreadable_while(conversation):
+            if failing[0]:
+                raise OSError("the store is gone")
+            await real(conversation)
+
+        monkeypatch.setattr(crew.manager, "load_agents", unreadable_while)
+        assert await app._background_notices.tell() == 0
+        failing[0] = False
+        assert await app._background_notices.tell() == 0  # still remembered
+
+        core = app._conversation
+        core._make(
+            Hold(SESSION, app._place(), None),
+            SwitchParts(workflow=None, processor=SimpleNamespace(reset=lambda: None),
+                        tracker=None, propose=None, status=None),
+            moved=False, opened_empty=False, deferred=False,
+        )
+
+        assert await app._background_notices.tell() == 1
+
+
+class TestADeliveredNotice:
+    async def test_it_counts_as_written(self, make_crew):
+        crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        app._conversation.written = False
+
+        assert await app._background_notices.tell() == 1
+
+        assert app._conversation.written is True
 
 
 class TestTwoAtOnce:

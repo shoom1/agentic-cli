@@ -2201,19 +2201,18 @@ class BaseCLIApp:
             while not self.session.app.is_running:
                 await asyncio.sleep(0.02)
             await self._name_waiting_proposals()
-            if target is None:
-                return
-            try:
-                await self._resume(target)  # one not opened stays in the run's own
-            except Exception as error:  # noqa: BLE001 - the new conversation goes on
-                logger.debug("startup_open_failed", session_id=target, exc_info=True)
-                reason = str(error) or type(error).__name__
-                if self._session_id == target:  # opened: the next turn goes there
-                    self.session.add_error(
-                        f"Opened '{target}', but could not show where it left off: {reason}"
-                    )
-                else:
-                    self.session.add_error(f"Could not open '{target}': {reason}")
+            if target is not None:
+                try:
+                    await self._resume(target)  # one not opened stays in the run's own
+                except Exception as error:  # noqa: BLE001 - the new conversation goes on
+                    logger.debug("startup_open_failed", session_id=target, exc_info=True)
+                    reason = str(error) or type(error).__name__
+                    if self._session_id == target:  # opened: the next turn goes there
+                        self.session.add_error(
+                            f"Opened '{target}', but could not show where it left off: {reason}"
+                        )
+                    else:
+                        self.session.add_error(f"Could not open '{target}': {reason}")
         # The turn lock is let go: its background sub-agents that ended untold
         # are told now, while the app waits at the prompt.
         self._background_notices.due()
