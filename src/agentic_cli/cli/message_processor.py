@@ -755,6 +755,40 @@ class MessageProcessor:
             fields={"agent_type": agent_type, "objective_length": len(objective)},
         )
 
+    async def process_follow(
+        self,
+        instance: str,
+        events: Any,
+        workflow_controller: "WorkflowController",
+        ui: "ThinkingPromptSession",
+        settings: "BaseSettings",
+    ) -> TurnResult:
+        """Show a background run in its instance's view as it goes.
+
+        The source is the run's own events (``RunEvents.follow``: what it
+        reported so far, then each event as it comes, until it ends), drawn
+        as ``process_instance`` draws a run: the instance's text is the
+        reply, its lines name nobody (``viewed``), and a request of the run
+        shows as this turn's (``ask``). Its tokens are the ledger's, not the
+        status bar's counter (no usage tracker). A cancel stops the showing,
+        not the run, and says nothing: the caller does.
+
+        Args:
+            instance: The sub-agent instance in view (``researcher-2``).
+            events: Its background run's events (a ``RunEvents``).
+            workflow_controller: Controller managing workflow lifecycle.
+            ui: UI session for output.
+            settings: Application settings.
+
+        Returns:
+            The outcome once the run has ended.
+        """
+        logger.info("following_background_run", instance=instance)
+        return await self._run_turn(
+            lambda workflow: events.follow(), workflow_controller, ui, settings, None,
+            viewed=instance,
+        )
+
     async def process_notice(
         self,
         text: str,
