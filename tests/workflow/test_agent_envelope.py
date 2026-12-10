@@ -12,27 +12,36 @@ or the JSON text of one), and never raises.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 import pytest
 
 from agentic_cli.workflow.agents.envelope import (
+    BACKGROUND_NOTICE_ASK,
+    BACKGROUND_NOTICE_ASK_SEVERAL,
+    BACKGROUND_NOTICE_HEADER,
     CANCELLED_BY,
+    INTERRUPTED_AT_CLOSE,
     INTERRUPTED_ERROR,
     STEP_LIMIT_ERROR,
     TIME_LIMIT_ERROR,
     TOKEN_LIMIT_ERROR,
+    background_notice,
     envelope,
     open_task_descriptions,
     read_envelope,
+    record_envelope,
     view_notice,
 )
 from agentic_cli.workflow.agents.runs import (
+    BACKGROUND,
     RUN_CANCELLED,
     RUN_COMPLETED,
     RUN_FAILED,
     RUN_INTERRUPTED,
     RUN_REFUSED,
     RUN_STARTED,
+    RunRecord,
 )
 from agentic_cli.workflow.sessions import RunRef, root_run
 
@@ -208,3 +217,125 @@ class TestTheViewNotice:
             '"error": null}'
         )
         assert json.loads(notice.split("its latest result: ", 1)[1]) == latest
+
+
+def ended_record(instance: str, status: str = RUN_COMPLETED, **fields) -> RunRecord:
+    """An ended background run of ``instance``'s, its first run, as its record keeps it."""
+    agent = instance.rpartition("-")[0]
+    return RunRecord(
+        ref=RunRef(agent, instance, f"{instance}#1", None, 1), call_id="c1",
+        title=fields.pop("title", f"Find {instance}."), status=status,
+        started=datetime(2026, 12, 9, 10, 0), ended=datetime(2026, 12, 9, 10, 5),
+        mode=BACKGROUND, told=False, **fields,
+    )
+
+
+class TestTheBackgroundNotice:
+    """One notice tells the root every background run that ended since the
+    last: the header, the ask (one run, or several), each run's envelope as
+    JSON, a line each, in end order; then the sentence naming the runs a
+    restart found interrupted."""
+
+    def test_the_texts(self):
+        assert BACKGROUND_NOTICE_HEADER == (
+            "[Automatic sub-agent notification — not written by the user]"
+        )
+        assert BACKGROUND_NOTICE_ASK == (
+            "A sub-agent you started in the background has finished. "
+            "Tell the user what it means."
+        )
+        assert BACKGROUND_NOTICE_ASK_SEVERAL == (
+            "Sub-agents you started in the background have finished. "
+            "Tell the user what their results mean."
+        )
+        assert INTERRUPTED_AT_CLOSE == (
+            "These sub-agents were interrupted when the app closed: {runs}. "
+            "Continue one with message_agent, or ask the user."
+        )
+
+    def test_nothing_is_no_notice(self):
+        assert background_notice([], []) is None
+
+    def test_one_run_the_ask_and_its_envelope(self):
+        found = envelope(RunRef("researcher", "researcher-1", "researcher-1#1", None, 1),
+                         RUN_COMPLETED, result="X is 42, in full.")
+
+        notice = background_notice(
+            [ended_record("researcher-1", result="X is 42")],
+            [], envelopes={"researcher-1#1": found},
+        )
+
+        assert notice == "\n".join([
+            BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK,
+            json.dumps(found, ensure_ascii=False),
+        ])
+
+    def test_several_runs_the_plural_ask_and_each_envelope_in_their_order(self):
+        first = ended_record("writer-1", result="Wrote it.")
+        second = ended_record("researcher-2", RUN_FAILED, result="Half.", error="boom")
+
+        notice = background_notice([first, second], [])
+
+        header, ask, *bodies = notice.split("\n")
+        assert (header, ask) == (BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK_SEVERAL)
+        assert [json.loads(body) for body in bodies] == [
+            record_envelope(first), record_envelope(second),
+        ]
+
+    def test_the_runs_a_restart_found_interrupted_are_named_last(self):
+        done = ended_record("writer-1", result="Wrote it.")
+        cut = ended_record("researcher-1", RUN_INTERRUPTED, error=INTERRUPTED_ERROR,
+                           title="Find X.")
+        other = ended_record("researcher-2", RUN_INTERRUPTED, error=INTERRUPTED_ERROR,
+                             title="Find Y.")
+
+        notice = background_notice([done], [cut, other])
+
+        assert notice.split("\n") == [
+            BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK,
+            json.dumps(record_envelope(done), ensure_ascii=False),
+            "These sub-agents were interrupted when the app closed: researcher-1 (Find X.), "
+            "researcher-2 (Find Y.). Continue one with message_agent, or ask the user.",
+        ]
+
+    def test_interrupted_runs_alone_have_no_ask(self):
+        cut = ended_record("researcher-1", RUN_INTERRUPTED, error=INTERRUPTED_ERROR,
+                           title="Find X.")
+
+        assert background_notice([], [cut]) == (
+            f"{BACKGROUND_NOTICE_HEADER}\n"
+            "These sub-agents were interrupted when the app closed: researcher-1 (Find X.). "
+            "Continue one with message_agent, or ask the user."
+        )
+
+
+class TestARecordsEnvelope:
+    """``record_envelope``: an ended run's envelope from its record alone (the
+    head of its result, ``RESULT_MAX``): what a notice carries for a run that
+    ended in an earlier process."""
+
+    def test_a_completed_run(self):
+        assert record_envelope(ended_record("researcher-1", result="X is 42.")) == {
+            "success": True, "agent": "researcher-1", "run": "researcher-1#1",
+            "status": RUN_COMPLETED, "partial": False, "result": "X is 42.", "error": None,
+        }
+
+    def test_a_cancelled_run_names_who_and_its_open_tasks(self):
+        record = ended_record(
+            "researcher-1", RUN_CANCELLED, result="Half.", partial=True,
+            error="stopped by its parent", cancelled_by="parent",
+            tasks=[{"description": "Look", "status": "completed"}, {"description": "Write"}],
+        )
+
+        assert record_envelope(record) == {
+            "success": False, "agent": "researcher-1", "run": "researcher-1#1",
+            "status": RUN_CANCELLED, "partial": True, "result": "Half.",
+            "error": "stopped by its parent", "cancelled_by": "parent",
+            "open_tasks": ["Write"],
+        }
+
+    def test_a_full_answer_names_no_open_tasks(self):
+        record = ended_record("researcher-1", result="Done.",
+                              tasks=[{"description": "Write"}])
+
+        assert "open_tasks" not in record_envelope(record)
