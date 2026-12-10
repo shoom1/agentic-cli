@@ -1427,3 +1427,104 @@ class TestTheAskNamesTheRun:
         (request,), _ = w.request_user_input.await_args
         assert request.run is None
         assert request.prompt.startswith("Tool `web_fetch` wants:")
+
+
+class TestAPromptWaitsForItsMomentOutsideTheLock:
+    """A prompt the workflow says must wait (``until_user_can_answer``: a
+    background run's, until the app can show it) waits before the engine's
+    one-prompt-at-a-time lock: a prompt that comes meanwhile is asked first,
+    and the waiting one once its moment comes. Waiting inside the lock would
+    hold every other prompt, a running turn's included, which could then
+    never end."""
+
+    async def test_a_prompt_that_comes_meanwhile_is_asked_first(self, ctx):
+        import asyncio
+
+        moment = asyncio.Event()
+        asked: list[str] = []
+
+        class Workflow:
+            def can_request_user_input(self) -> bool:
+                return True
+
+            async def until_user_can_answer(self, request) -> None:
+                if "a.test" in request.prompt:
+                    await moment.wait()
+
+            async def request_user_input(self, request) -> str:
+                asked.append("a" if "a.test" in request.prompt else "b")
+                return ALLOW_ONCE_CHOICE
+
+        engine = PermissionEngine(settings=_stub_settings(), workflow=Workflow(), ctx=ctx)
+        http = [Capability("http.read", target_arg="url")]
+        waiting = asyncio.create_task(engine.check("web_fetch", http, {"url": "https://a.test/"}))
+        await asyncio.sleep(0)
+
+        other = await asyncio.wait_for(
+            engine.check("web_fetch", http, {"url": "https://b.test/"}), 5
+        )
+        assert asked == ["b"]
+        moment.set()
+        first = await asyncio.wait_for(waiting, 5)
+
+        assert asked == ["b", "a"]
+        assert (first.allowed, other.allowed) == (True, True)
+
+    async def test_the_wait_comes_for_any_request_even_one_the_workflow_cannot_ask(self, ctx):
+        """The workflow decides what a request waits for, whether or not it
+        could be asked now: an approver set meanwhile must not be waited for
+        inside the lock."""
+        waited: list[str] = []
+
+        class Workflow:
+            def can_request_user_input(self) -> bool:
+                return False
+
+            async def until_user_can_answer(self, request) -> None:
+                waited.append(request.tool_name)
+
+            async def request_user_input(self, request) -> str:
+                from agentic_cli.workflow.events import UserInputUnavailable
+
+                raise UserInputUnavailable("nobody")
+
+        engine = PermissionEngine(settings=_stub_settings(), workflow=Workflow(), ctx=ctx)
+        http = [Capability("http.read", target_arg="url")]
+
+        result = await engine.check("web_fetch", http, {"url": "https://a.test/"})
+
+        assert waited == ["web_fetch"]
+        assert result.allowed is False
+
+    async def test_a_wait_that_raises_denies_that_call(self, ctx):
+        """An app's ``ready`` that raises is a prompt that failed: the call is
+        denied with a reason the model can read, as any prompt's failure is."""
+        import asyncio
+
+        class Workflow:
+            def __init__(self, error: BaseException) -> None:
+                self.error = error
+
+            def can_request_user_input(self) -> bool:
+                return True
+
+            async def until_user_can_answer(self, request) -> None:
+                raise self.error
+
+            async def request_user_input(self, request) -> str:
+                raise AssertionError("not asked")
+
+        http = [Capability("http.read", target_arg="url")]
+        engine = PermissionEngine(
+            settings=_stub_settings(), workflow=Workflow(RuntimeError("boom")), ctx=ctx
+        )
+
+        result = await engine.check("web_fetch", http, {"url": "https://a.test/"})
+
+        assert (result.allowed, "approval prompt failed: boom" in result.reason) == (False, True)
+
+        cancelled = PermissionEngine(
+            settings=_stub_settings(), workflow=Workflow(asyncio.CancelledError()), ctx=ctx
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled.check("web_fetch", http, {"url": "https://a.test/"})

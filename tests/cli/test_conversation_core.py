@@ -570,3 +570,84 @@ class TestTheAppsConversation:
         app._turned = True
 
         assert (app._conversation.session_id, app._conversation.turned) == ("s", True)
+
+
+# -- conversations left while their background runs work ---------------------------------
+
+
+def kept_core(folder: Path, monkeypatch, working: dict[str, int]) -> ConversationCore:
+    """A core in "B" that left "A" while ``working["A"]`` background runs of
+    it work (``background_working`` is read from ``working``)."""
+    import agentic_cli.cli.conversation as conversation
+
+    where = place(folder)
+    core = ConversationCore("A", where)
+    assert core.hold("A") is None
+    monkeypatch.setattr(
+        conversation, "background_working", lambda workflow, sid, user=None: working.get(sid, 0)
+    )
+    hold = core.acquire("B")
+    core._keep_left(object())
+    core.commit(hold)
+    core.session_id = "B"
+    return core
+
+
+def test_an_abandoned_switch_back_lets_go_a_conversation_whose_last_run_ended(
+    tmp_path, monkeypatch
+):
+    """The hold taken back for a switch that then does not happen goes back to
+    being kept, unless its last background run ended while it was out: then
+    nothing keeps it, and it is let go."""
+    working = {"A": 1}
+    core = kept_core(tmp_path, monkeypatch, working)
+    where = core.place
+    assert held_elsewhere(where, "A") is not None  # kept
+
+    taken_back = core.acquire("A")
+    working["A"] = 0
+    assert core.let_go_left(object()) == ["A"]  # its last run ends meanwhile
+    core.abandon(taken_back)  # the switch back did not happen
+
+    assert held_elsewhere(where, "A") is None
+
+
+def test_an_abandoned_switch_back_keeps_a_conversation_whose_runs_still_work(
+    tmp_path, monkeypatch
+):
+    core = kept_core(tmp_path, monkeypatch, {"A": 1})
+
+    core.abandon(core.acquire("A"))
+
+    assert held_elsewhere(core.place, "A") is not None
+    assert core.let_go_left(object()) == []
+
+
+def test_release_lets_go_of_the_open_conversation_and_every_one_kept(tmp_path, monkeypatch):
+    core = kept_core(tmp_path, monkeypatch, {"A": 1})
+    where = core.place
+
+    core.release()
+
+    assert held_elsewhere(where, "A") is None
+    assert held_elsewhere(where, "B") is None
+
+
+async def test_the_turn_lock_tells_after_the_next_holder_took_it():
+    """A callback told at a release runs after a waiter took the lock, and
+    after the code that released it went on: it sees the state left."""
+    from agentic_cli.cli.conversation import TurnLock
+
+    lock = TurnLock()
+    seen: list[bool] = []
+    lock.on_release(lambda: seen.append(lock.locked()))
+    await lock.acquire()
+    waiter = asyncio.create_task(lock.acquire())
+    await asyncio.sleep(0)
+    lock.release()
+    await waiter
+    await asyncio.sleep(0)
+    lock.release()
+    await asyncio.sleep(0)
+
+    assert seen == [True, False]

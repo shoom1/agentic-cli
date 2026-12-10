@@ -86,6 +86,10 @@ class JobMonitor:
         tell_background: Called at a tick that finds background sub-agents
             of the current conversation ended untold: the app tells them when
             it is idle (``BackgroundNotices.due``). None: nobody.
+        each_tick: Called at every tick of a ready workflow, last: a
+            background sub-agent's request that waits for an empty input
+            line is asked once one is cleared (``BackgroundInput.wake``).
+            None: nobody.
     """
 
     def __init__(
@@ -99,10 +103,12 @@ class JobMonitor:
         conversation: "Callable[[], tuple[str | None, str | None]] | None" = None,
         kept_elsewhere: KeptElsewhere | None = None,
         tell_background: "Callable[[], None] | None" = None,
+        each_tick: "Callable[[], None] | None" = None,
     ) -> None:
         self._ui = ui
         self._kept_elsewhere = kept_elsewhere
         self._tell_background = tell_background
+        self._each_tick = each_tick
         self._controller = controller
         self._settings = settings
         # (user, session) of the conversation shown: the resume cue counts its
@@ -215,6 +221,8 @@ class JobMonitor:
             self._controller.update_status_bar(self._ui)
         if untold and self._tell_background is not None:
             self._tell_background()
+        if self._each_tick is not None:
+            self._each_tick()
         return segment
 
     def show_agents(self) -> None:

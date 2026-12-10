@@ -35,6 +35,11 @@ What the workflow answers:
   directory, then ends ("X is 42.") untold, and the manager tells the app
   (``on_background_end``). The notice (``tell_background``) is answered
   ``Told: <the instances it names>``.
+- ``background ask``: as ``background``, but once ``bg-release`` appears the
+  run asks the user a free-text question ("What colour?") through the app's
+  background approver (``set_background_input``: it waits for ``ready``,
+  then ``ask``), writes the answer to a file ``bg-answer`` in the working
+  directory, and ends.
 - anything else: ``Echo: <message>``, at once, and the call's usage: a
   4,000-token prompt against a 16,000-token trigger (``ctx 4k/16k (25%)``).
 
@@ -122,6 +127,8 @@ class ScriptedManager:
         #: Told as a ``background`` run ends (``on_background_end``), and its task.
         self._background_end: Any = None
         self._background_runs: set[asyncio.Task[None]] = set()
+        #: The app's background approver: its ``ask`` and ``ready``.
+        self._background_input: tuple[Any, Any] | None = None
         self._sessions: set[str | None] = set()
         #: Each stored conversation's messages and when it last changed.
         self._messages: dict[str, list[dict]] = {}
@@ -306,6 +313,12 @@ class ScriptedManager:
     def on_background_end(self, callback) -> None:
         self._background_end = callback
 
+    def set_background_input(self, ask, *, ready) -> None:
+        self._background_input = (ask, ready)
+
+    def clear_background_input(self) -> None:
+        self._background_input = None
+
     def untold_background(self, session_id=None, user_id=None) -> list:
         conversation = self.session_ref(session_id)  # one user here
         return [r for r in self.agent_runs.records(conversation) if r.told is False]
@@ -318,10 +331,20 @@ class ScriptedManager:
         self.agent_runs.mark_told(conversation, [record.ref.run for record in untold])
         yield WorkflowEvent.text("Told: " + ", ".join(r.ref.instance for r in untold))
 
-    async def _in_background(self, conversation: SessionRef, ref) -> None:
-        """A ``background`` run: it works until ``bg-release`` appears, then ends."""
+    async def _in_background(self, conversation: SessionRef, ref, *, asks: bool = False) -> None:
+        """A ``background`` run: it works until ``bg-release`` appears, then
+        (``background ask``) asks its question, then ends."""
         while not Path("bg-release").exists():
             await asyncio.sleep(0.05)
+        if asks and self._background_input is not None:
+            ask, ready = self._background_input
+            set_active_turn(conversation)  # a background run's context names its conversation
+            request = UserInputRequest(
+                request_id="bg", tool_name="ask_clarification", prompt="What colour?",
+                input_type=InputType.TEXT, run=ref,
+            )
+            await ready(request)
+            Path("bg-answer").write_text(await ask(request))
         self._observe(conversation, WorkflowEvent.agent_run(
             ref, "completed", call_id="c1", result="X is 42.", instance_status="idle",
         ))
@@ -343,7 +366,7 @@ class ScriptedManager:
                 ref, "completed", call_id="c1", result="X is 42.", instance_status="idle",
             ))
             yield WorkflowEvent.text("The researcher found X.")
-        elif message == "background":
+        elif message in ("background", "background ask"):
             conversation = self.session_ref(session_id)
             ref = self.agent_runs.run_for(conversation, None, "c1", "researcher")
             self._observe(conversation, WorkflowEvent.agent_run(
@@ -351,7 +374,9 @@ class ScriptedManager:
                 brief={"title": "Find X.", "objective": "Find X."},
                 started_by="agent:root", mode="background",
             ))
-            task = asyncio.create_task(self._in_background(conversation, ref))
+            task = asyncio.create_task(
+                self._in_background(conversation, ref, asks=message == "background ask")
+            )
             self._background_runs.add(task)
             task.add_done_callback(self._background_runs.discard)
             yield WorkflowEvent.text("Started it in the background.")

@@ -56,6 +56,7 @@ from agentic_cli.cli.waiting_jobs import (
     waiting_here,
 )
 from agentic_cli.logging import Loggers
+from agentic_cli.workflow.agents import BACKGROUND, RUN_WORKING_STATUSES
 
 if TYPE_CHECKING:
     from agentic_cli.workflow.context import CompactResult
@@ -69,6 +70,35 @@ NOT_KEPT = (
     "session_store is memory: conversations are not kept. "
     "Set it to sqlite to keep and resume them (applies at the next start)."
 )
+
+
+class TurnLock(asyncio.Lock):
+    """The conversation's turn lock, which tells whoever asked when it is let go.
+
+    Everything that writes to the conversation takes it (a turn, a notice,
+    ``/compact``, a view's run, a switch), so letting it go is the one
+    moment "the turn has ended" is known at: a background sub-agent's request
+    that waits for the user to be free is asked then (``on_release``).
+    The callbacks run through ``call_soon``, after a waiter that takes the
+    lock next has taken it and after the code that released it went on (a
+    notice told at the turn's end takes the lock first), so each sees the
+    state the app is left in.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._on_release: list[Callable[[], None]] = []
+
+    def on_release(self, callback: Callable[[], None]) -> None:
+        """Call ``callback`` (soon) each time the lock is let go."""
+        self._on_release.append(callback)
+
+    def release(self) -> None:
+        super().release()
+        if self._on_release:
+            loop = asyncio.get_running_loop()
+            for callback in self._on_release:
+                loop.call_soon(callback)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +291,7 @@ class ConversationCore:
         #: dialog). thinking-prompt runs one input handler at a time, so it
         #: orders them against the startup resume (a task of its own) and an
         #: app's own tasks.
-        self.turn_lock = asyncio.Lock()
+        self.turn_lock = TurnLock()
         self._lock: ConversationLock | None = None
         #: The run said its conversation runs unheld (a lock that could not be
         #: taken): said once a run.
@@ -282,6 +312,12 @@ class ConversationCore:
         #: ``/new`` (``drop_left``). Nothing lists or opens them, and a job
         #: of one would never be told.
         self.to_drop: list[str] = []
+        #: Conversations this process left while background runs of them
+        #: worked (``/new``, ``/resume``), each at its place: held still, so no
+        #: other process opens one while its runs write to it, until the last
+        #: ends (``let_go_left``) or the app opens it again.
+        #: Each with the key its lock holds it under (``ConversationLock.keep``).
+        self._kept: dict[tuple[str, Place], tuple] = {}
 
     @property
     def fresh(self) -> bool:
@@ -341,7 +377,11 @@ class ConversationCore:
     def abandon(self, hold: Hold) -> None:
         """Let ``hold`` go: the switch to it did not happen."""
         if hold.taken is not None and self._lock is not None:
-            self._lock.abandon(hold.taken)
+            # One taken back from the kept ones is kept again only while it
+            # still is: its last background run may have ended meanwhile
+            # (``let_go_left``), and then nothing would ever let it go.
+            keep = (hold.session_id, hold.place) in self._kept
+            self._lock.abandon(hold.taken, keep=keep)
 
     def hold(self, session_id: str, place: Place | None = None) -> int | None:
         """Hold ``session_id``'s conversation, letting go of the one held before.
@@ -359,9 +399,38 @@ class ConversationCore:
         return None
 
     def release(self) -> None:
-        """Let go of the conversation held (at exit)."""
+        """Let go of the conversation held, and of those left and kept (at exit)."""
         if self._lock is not None:
-            self._lock.release()
+            self._lock.close()
+        self._kept.clear()
+
+    def let_go_left(self, workflow: Any) -> list[str]:
+        """Let go of each conversation left and kept held whose background
+        runs have all ended in ``workflow`` (None: no workflow ready, so none
+        works); the ids let go."""
+        gone = []
+        for session_id, place in sorted(self._kept, key=lambda kept: kept[0]):
+            if background_working(workflow, session_id, place.user):
+                continue
+            key = self._kept.pop((session_id, place))
+            if self._lock is not None:
+                self._lock.let_go(key)
+            logger.info("conversation_let_go", session_id=session_id)
+            gone.append(session_id)
+        return gone
+
+    def _keep_left(self, workflow: Any) -> None:
+        """Keep holding the conversation being left while background runs of
+        it work in ``workflow``: they write its records and transcripts on."""
+        left, place = self.session_id, self.place
+        if left is None or place is None or not place.locked or self._lock is None:
+            return
+        if not background_working(workflow, left, place.user):
+            return
+        key = self._lock.keep()
+        if key is not None:
+            self._kept[(left, place)] = key
+            logger.info("conversation_kept_held", session_id=left)
 
     async def drop_left(self, parts: TurnParts) -> bool:
         """Drop the conversations ``/new`` left that the workflow's store may
@@ -1165,7 +1234,10 @@ class ConversationCore:
         conversation, here or ``moved`` to another place, keeps what it was;
         the same id stored in another place is another conversation."""
         same = hold.session_id == self.session_id and (moved or hold.place == self.place)
+        if not same:
+            self._keep_left(parts.workflow)
         self.commit(hold)
+        self._kept.pop((hold.session_id, hold.place), None)  # held as the open one now
         self.place = hold.place
         self.session_id = hold.session_id
         self.turned = False
@@ -1187,6 +1259,21 @@ class ConversationCore:
         if self._lock is None:
             self._lock = ConversationLock(place.locks)
         return self._lock
+
+
+def background_working(workflow: Any, session_id: str, user: str | None = None) -> int:
+    """How many background runs of ``session_id``'s conversation work in
+    ``workflow`` (its records in memory; 0 for no workflow)."""
+    if workflow is None:
+        return 0
+    try:
+        records = workflow.agent_runs.records(workflow.session_ref(session_id, user))
+    except (AttributeError, RuntimeError):
+        return 0
+    return sum(
+        1 for record in records
+        if record.mode == BACKGROUND and record.status in RUN_WORKING_STATUSES
+    )
 
 
 #: Set while the CLI tells finished jobs on its own (at a turn's end, or a

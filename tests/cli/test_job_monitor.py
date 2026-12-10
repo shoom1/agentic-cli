@@ -210,6 +210,21 @@ class TestPollOnce:
         await mon.poll_once()
         assert ctrl.status_updates == 0
 
+    async def test_each_tick_is_called_once_a_tick_of_a_ready_workflow(self, jm: JobManager):
+        ui = FakeUI()
+        ctrl = FakeController(ui, jm)
+        ticks: list[str | None] = []
+        mon = JobMonitor(ui, ctrl, each_tick=lambda: ticks.append(ctrl.jobs_status_segment))
+
+        jm.submit(tool="run_shell_job", backend="subprocess", spec={"command": "sleep 2"})
+        await mon.poll_once()
+        await mon.poll_once()
+        ctrl.is_ready = False
+        await mon.poll_once()
+
+        # Twice, each after the segment was published (it is called last).
+        assert len(ticks) == 2 and all("running" in (tick or "") for tick in ticks)
+
     async def test_no_manager_is_safe(self, tmp_path: Path):
         ui = FakeUI()
         ctrl = FakeController(ui, None)  # workflow has no job_manager

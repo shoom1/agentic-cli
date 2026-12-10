@@ -575,6 +575,68 @@ the start of the entry's title.
 
 ### Added
 
+- **A background sub-agent's questions and permission prompts reach the
+  user, on both backends.** A background run asks through the app's
+  background approver (provisional: the manager's
+  `set_background_input(ask, *, ready)`, `clear_background_input()` and
+  `until_user_can_answer(request)`): its request first waits until `ready`
+  says the user can be asked, the run `input_required` with its working slot
+  lent (the status bar says `agents: 1 needs you`), then `ask` asks it. A
+  permission prompt waits before the permission engine's
+  one-prompt-at-a-time lock, so a turn's own prompts meanwhile are asked
+  first and the turn can end; a turn's own requests never wait. Without an
+  approver a background run's question gets `UserInputUnavailable` and its
+  prompt is denied at once, the run keeping its slot ("No one is there to
+  answer a background sub-agent's request: the app set no background
+  approver.", `NO_BACKGROUND_APPROVER`); an approver whose `ready` raises
+  denies that call like any prompt that failed, and one set while a request
+  queued behind another prompt is asked, never waited for inside the lock.
+  The CLI is the approver of every manager it publishes (`WorkflowController.set_background_input`,
+  `agentic_cli.cli.background_input`): the dialog shows at once when the
+  run's conversation is open, no turn runs and the input line is empty,
+  else when the turn ends (the conversation's turn lock is let go:
+  `ConversationCore.turn_lock` is a `TurnLock`, with `on_release(callback)`),
+  once a line you typed is sent or a command ran, or at the next tick of the
+  status bar's job monitor (`JobMonitor(each_tick=)`); while one such dialog
+  shows, the main agent is told nothing (a run that ends meanwhile is told
+  when it closes, and the next waiting request is asked); in the view of the
+  run's instance at once, as in a turn; another conversation's request waits
+  until it is opened; and only while the prompt runs. It is titled for the
+  instance (`researcher-2 · Permission`, `researcher-2 asks`), one at a time
+  with the turns' dialogs (`MessageProcessor.ask`), and Esc gives the
+  dialog's default: a permission prompt denies that one call, a question
+  gets an empty answer, and the run goes on. Exiting with a request waiting
+  (or its dialog on screen) interrupts the run: no dialog shows after the
+  prompt, the exit's release ends it `interrupted`, and the next start names
+  it.
+- **`/new` and `/resume` while background sub-agents work.** On a durable
+  store, on the same backend, they leave the conversation's background runs
+  working (`/new <other backend>` or a conversation another backend keeps
+  opens on a new manager, and the old manager's release interrupts them),
+  and the CLI keeps holding the conversation it left
+  (`ConversationLock.keep`, `kept`, `let_go`, `close`) until its last
+  background run ends (at exit, until the release has written their
+  records), so no other process opens it while they write to it;
+  `/sessions --delete` of such a conversation interrupts its background runs
+  first; `/resume` back to it takes that hold again, and its runs' notices are told there. On the memory store, which
+  keeps one conversation, `/new` stops the left conversation's background
+  runs (`interrupted`) before it drops it, and says so once: "Stopped 1
+  background sub-agent of the conversation you left: the memory store keeps
+  one conversation." ("Stopped 2 background sub-agents ..."). New
+  (provisional): the manager's `interrupt_background(*, session_id=None,
+  user_id=None, wait=BACKGROUND_RELEASE_WAIT)`.
+- **A working background sub-agent's view follows its run.** `/agent <id>` of
+  an instance whose run works in the background shows that run there as it
+  goes: what it reported so far, then each event as it comes, drawn as a run
+  you started there is (its text the reply), after "researcher-2 works in the
+  background: its run shows here as it goes. Ctrl+C stops showing it, not the
+  run; /agent stop researcher-2 stops the run.". Ctrl+C stops the showing
+  ("No longer showing researcher-2's run: it works on in the background."),
+  `/back` leaves without waiting for the run, and `/agent stop` stops it; a
+  line typed there is given to the run. A finished one's view shows its
+  recap, as before. New (provisional): the manager's `run_events(run, *,
+  session_id=None, user_id=None)`, `MessageProcessor.process_follow`, and
+  `AgentView.follow()`, `following` and `stop_following()`.
 - **The main agent is told its background sub-agents ended, in one notice
   for every run that ended since the last, on both backends.** A background
   run's end waits untold (`RunRecord.told`: None for a blocking run, False
@@ -675,9 +737,11 @@ the start of the entry's title.
   of its own (its tree's runs count toward `max_runs_per_turn` there; the
   start counted in the turn that made it), reports to events of its own
   (`agentic_cli.workflow.agents.run_events.RunEvents`: the last 1,000 kept,
-  and followed live), and has no input callback: its questions get
-  `UserInputUnavailable` and its permission prompts are denied, as a task's
-  after its turn. The turn's end and its Ctrl+C leave it working (its record
+  and followed live), and asks the user through the app's background
+  approver (**A background sub-agent's questions and permission prompts
+  reach the user...**; without one its questions get `UserInputUnavailable`
+  and its permission prompts are denied, as a task's after its turn). The
+  turn's end and its Ctrl+C leave it working (its record
   `running`, its calls' record kept), a second turn runs beside it, and it
   ends as a blocking run does (`completed`, its instance `idle`, its slot
   back); its end is in its record, its tokens in the conversation's ledger
@@ -991,7 +1055,9 @@ the start of the entry's title.
   key binding of the view's own, active only while its run works: the user's
   stop, the sub-agent `stopped`); `/exit` while it works interrupts it, as a
   process exit does (`interrupted`, the sub-agent `idle`, so its parent may
-  continue it). `/back` waits for a run still working,
+  continue it). A sub-agent working in the background is shown there as its
+  run goes (**A working background sub-agent's view follows its run.**).
+  `/back` waits for a run you started there that still works,
   prints `── back to main ──`, and, when a run you started there ended, the
   main agent gets one notice turn with its latest envelope (`tell_root`),
   drawn as a job's notice is; the main agent's notices (finished jobs,

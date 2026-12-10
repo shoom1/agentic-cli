@@ -3,7 +3,7 @@
 sub-agent's view (``/agent <id>``: a follow-up, a line that steers the run
 that works, Ctrl+C on it, ``/back``; ``/agent new``: a new
 sub-agent's first run in its view) and a background sub-agent's notice,
-told while the app waits at the prompt.
+told while the app waits at the prompt, and its question, asked there.
 
 thinking-prompt 0.4's Ctrl+C cancels the turn's task, its dialogs are
 ``Dialog`` objects, drawn in a box or inline, and it refuses Enter while a
@@ -665,3 +665,37 @@ def test_a_background_runs_notice_is_drawn_above_the_prompt_while_the_app_waits(
     assert transcript.count("Told: researcher-1") == 1
     assert "Told:" not in stderr and "Traceback" not in stderr
     assert "Busy" not in transcript
+
+
+def test_a_background_runs_question_is_asked_while_the_app_waits(tmp_path):
+    """A background run's question, asked while the app waits at the prompt
+    with an empty line, is drawn at once, titled for its instance; the
+    answer reaches the run, which ends and is told."""
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    console = Console(cwd, home, stderr="terminal")
+    try:
+        console.type_line("background ask")
+        console.expect("Started it in the background.")
+        console.expect(">>>")
+
+        (cwd / "bg-release").touch()
+        console.expect("researcher-1 asks")
+        console.expect("What colour?")
+        console.send("\r")  # edit the answer
+        console.send("teal")
+        console.expect("teal")
+        console.send("\r")  # keep it
+        console.send("\t")  # on to OK
+        console.send("\r")  # press it
+        console.expect("Told: researcher-1")
+        console.type_line("hello")
+        console.expect("Echo: hello")
+        console.exit()
+    finally:
+        stderr = console.stderr_text()
+        console.close()
+
+    assert (cwd / "bg-answer").read_text() == "teal"
+    assert "Traceback" not in stderr

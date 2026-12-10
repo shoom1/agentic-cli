@@ -26,17 +26,25 @@ from agentic_cli.workflow.factory import orchestrator_of
 from agentic_cli.workflow.settings import OrchestratorType
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from agentic_cli.cli.usage_tracker import UsageTracker
     from agentic_cli.config import BaseSettings
     from agentic_cli.workflow.agents.policy import SubAgentPolicy
     from agentic_cli.workflow.base_manager import BaseWorkflowManager
     from agentic_cli.workflow.config import AgentConfig
+    from agentic_cli.workflow.events import UserInputRequest
     from agentic_cli.workflow.sessions import RunRef, SessionRef
     from thinking_prompt import ThinkingPromptSession
 
 logger = Loggers.cli()
+
+#: An app's approver of background runs' requests: how it asks, and how it
+#: says the user can be asked (``set_background_input``).
+_Approver = tuple[
+    "Callable[[UserInputRequest], Awaitable[str]]",
+    "Callable[[UserInputRequest], Awaitable[None]]",
+]
 
 #: The backends a manager's ``backend_type`` may name.
 _ORCHESTRATORS = frozenset(o.value for o in OrchestratorType)
@@ -231,6 +239,9 @@ class WorkflowController:
         # Told as each published manager's background runs end
         # (``on_background_end``); None: no one.
         self._background_end: "Callable[[SessionRef | None, RunRef], None] | None" = None
+        # How each published manager's background runs ask the user
+        # (``set_background_input``): (ask, ready); None: they ask no one.
+        self._background_input: "_Approver | None" = None
         # While a sub-agent's view is open, what the bar says of its instance,
         # in place of the main agent's model and tokens; None in the main
         # conversation.
@@ -247,12 +258,31 @@ class WorkflowController:
         if self._workflow is not None:
             self._watch(self._workflow)
 
+    def set_background_input(
+        self,
+        ask: "Callable[[UserInputRequest], Awaitable[str]]",
+        *,
+        ready: "Callable[[UserInputRequest], Awaitable[None]]",
+    ) -> None:
+        """Ask the user the background runs' questions and permission prompts
+        through ``ask``, each once ``ready`` returns: the manager published
+        now and every one published later is given them (its
+        ``set_background_input``)."""
+        self._background_input = (ask, ready)
+        if self._workflow is not None:
+            self._watch(self._workflow)
+
     def _watch(self, manager: "BaseWorkflowManager") -> None:
         """Give ``manager``, as it is published, the background-end callback
-        (an application's own manager without ``on_background_end`` gets none)."""
+        and the background approver (an application's own manager without
+        ``on_background_end`` or ``set_background_input`` gets none)."""
         install = getattr(manager, "on_background_end", None)
         if self._background_end is not None and callable(install):
             install(self._background_end)
+        approve = getattr(manager, "set_background_input", None)
+        if self._background_input is not None and callable(approve):
+            ask, ready = self._background_input
+            approve(ask, ready=ready)
 
     @property
     def agent_configs(self) -> tuple["AgentConfig", ...]:

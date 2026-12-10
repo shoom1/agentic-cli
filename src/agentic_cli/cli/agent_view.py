@@ -92,6 +92,13 @@ STEERED = "Given to {instance}'s run before its next step."
 TELLING = "↻ Telling the main agent what you did with {instance}."
 #: What ``/jobs resume`` says in a view.
 JOBS_WAIT = "In a sub-agent's view the main agent's notices wait: /back tells them."
+#: What a view says as it starts showing the instance's background run.
+FOLLOWING = (
+    "{instance} works in the background: its run shows here as it goes. "
+    "Ctrl+C stops showing it, not the run; /agent stop {instance} stops the run."
+)
+#: What Ctrl+C says when it stops showing it.
+NOT_FOLLOWING = "No longer showing {instance}'s run: it works on in the background."
 
 
 class AgentView:
@@ -131,6 +138,8 @@ class AgentView:
         # which waits for it here (and not for the turn lock, where a Ctrl+C
         # would make it say "Operation cancelled..." once more).
         self._last: asyncio.Task[None] | None = None
+        # The task showing the instance's background run as it goes (``follow``).
+        self._following: asyncio.Task[None] | None = None
 
     # -- what it shows ---------------------------------------------------------------
 
@@ -231,6 +240,69 @@ class AgentView:
         """Whether a run the user started here is still going (or waits to start)."""
         return any(not run.done() for run in self._runs)
 
+    @property
+    def following(self) -> bool:
+        """Whether the view shows the instance's background run as it goes (``follow``)."""
+        return self._following is not None and not self._following.done()
+
+    def follow(self) -> bool:
+        """Show the instance's background run here while it works, in a task
+        of its own: what it reported so far, then each event as it comes
+        (the manager's ``run_events``), drawn as a run the user started
+        here is (``MessageProcessor.process_follow``), its text the reply.
+        The run is not the view's: Ctrl+C stops the showing (``stop``),
+        ``/back`` too, and ``/agent stop`` stops the run.
+
+        Returns:
+            Whether it shows one: False for an instance not running in the
+            background (or a workflow that is down).
+        """
+        if self.following:
+            return True
+        record = self.record()
+        if record is None or record.status != INSTANCE_RUNNING or not record.runs:
+            return False
+        app = self.app
+        try:
+            events = app.workflow.run_events(
+                record.runs[-1],
+                session_id=self.conversation.session_id,
+                user_id=self.conversation.user_id,
+            )
+        except (RuntimeError, AttributeError):
+            return False
+        if events is None or events.ended:
+            return False
+        app.session.add_message("system", FOLLOWING.format(instance=self.instance))
+        follow = asyncio.create_task(
+            self._follow(events), name=f"view of {self.instance}'s background run"
+        )
+        follow.add_done_callback(self._ended)
+        # A line typed while it shows the run's end waits for it.
+        self._following = self._last = follow
+        return True
+
+    async def _follow(self, events: Any) -> None:
+        """Draw the background run's ``events`` until it ends (or the showing stops)."""
+        app = self.app
+        try:
+            await self.processor.process_follow(
+                self.instance, events,
+                workflow_controller=app._workflow_controller,
+                ui=app.session,
+                settings=app.settings,
+            )
+        finally:
+            self.refresh()
+
+    def stop_following(self) -> bool:
+        """Stop showing the background run (the run goes on). Whether it showed one."""
+        if not self.following:
+            return False
+        assert self._following is not None
+        self._following.cancel()
+        return True
+
     async def take(self, line: str) -> None:
         """A line the user typed in the view: given to the run that works, or
         the instance's next run, started in a task of its own (``settled``
@@ -296,11 +368,15 @@ class AgentView:
             self.app.session.add_error(f"Error: {str(error) or type(error).__name__}")
 
     def stop(self) -> bool:
-        """Stop the run in view (the user's stop: the instance is ``stopped``).
-        Whether one was working."""
+        """Stop the run in view (the user's stop: the instance is ``stopped``),
+        or stop showing a background run there (``NOT_FOLLOWING``: the run
+        goes on). Whether one was working or shown."""
         working = [run for run in self._runs if not run.done()]
         for run in working:
             run.cancel()
+        if self.stop_following():
+            self.app.session.add_message("system", NOT_FOLLOWING.format(instance=self.instance))
+            return True
         return bool(working)
 
     def interrupt(self) -> bool:
@@ -311,9 +387,10 @@ class AgentView:
         it. A line waiting to run is cancelled before it starts. Whether one
         was working; ``settled`` waits for it.
         """
+        following = self.stop_following()
         working = [run for run in self._runs if not run.done()]
         if not working:
-            return False
+            return following
         try:
             self.app.workflow.interrupt_instance(
                 self.instance,
@@ -327,9 +404,12 @@ class AgentView:
         return True
 
     async def settled(self) -> None:
-        """Wait until no run the user started here works (none is stopped)."""
-        while self._runs:
-            await asyncio.wait(set(self._runs))
+        """Wait until no run the user started here works (none is stopped),
+        and the background run shown here is no longer (stop showing it
+        first: it works until its run ends)."""
+        while self._runs or self.following:
+            showing = {self._following} if self._following is not None and self.following else set()
+            await asyncio.wait({*self._runs, *showing})
 
 
 # -- entering and leaving ------------------------------------------------------------
@@ -366,12 +446,15 @@ async def open_view(app: Any, instance: str) -> bool:
         if current.instance == instance and current.conversation == conversation:
             current.show(record)
             current.refresh()
+            current.follow()
             return True
         await leave_view(app)
     latest = workflow.instance_result(
         instance, session_id=conversation.session_id, user_id=conversation.user_id
     )
-    _enter(app, AgentView(app, instance, conversation, told=(latest or {}).get("run")), record)
+    view = AgentView(app, instance, conversation, told=(latest or {}).get("run"))
+    _enter(app, view, record)
+    view.follow()  # its run working in the background shows here as it goes
     return True
 
 
@@ -459,6 +542,7 @@ async def leave_view(app: Any) -> bool:
     if view is None:
         app.session.add_message("system", NOT_IN_VIEW)
         return False
+    view.stop_following()  # a background run shown here goes on
     await view.settled()
     app._agent_view = None
     controller = app._workflow_controller
@@ -508,7 +592,9 @@ def bind_ctrl_c(session: Any, view: Callable[[], AgentView | None]) -> bool:
 
     def working() -> bool:
         current = view()
-        return current is not None and current.working
+        return current is not None and (
+            current.working or getattr(current, "following", False)
+        )
 
     @bindings.add("c-c", filter=Condition(working))
     def stop_the_run_in_view(event: Any) -> None:

@@ -92,3 +92,52 @@ def test_a_switch_that_does_not_happen_lets_the_new_one_go(tmp_path):
 
     assert theirs.take((*KEY, "xyz")) is None
     assert ConversationLock(tmp_path).take((*KEY, "abc")) == os.getpid()
+
+
+def test_a_conversation_kept_stays_held_after_the_next_commit_until_let_go(tmp_path):
+    """A conversation left while its background runs work (``keep``)."""
+    mine = ConversationLock(tmp_path)
+    mine.take((*KEY, "abc"))
+
+    assert mine.keep() == (*KEY, "abc")
+    mine.commit(mine.acquire((*KEY, "xyz")))
+
+    assert mine.kept == {(*KEY, "abc")}
+    assert ConversationLock(tmp_path).take((*KEY, "abc")) == os.getpid()  # still held
+    assert mine.let_go((*KEY, "abc")) is True
+    assert mine.kept == frozenset()
+    assert ConversationLock(tmp_path).take((*KEY, "abc")) is None
+    assert mine.let_go((*KEY, "abc")) is False
+
+
+def test_a_kept_conversation_is_taken_back_not_locked_again(tmp_path):
+    mine = ConversationLock(tmp_path)
+    mine.take((*KEY, "abc"))
+    mine.keep()
+    mine.take((*KEY, "xyz"))
+
+    taken = mine.acquire((*KEY, "abc"))  # a second lock of its own would be refused
+    mine.abandon(taken)  # the switch back did not happen: kept again
+    assert mine.kept == {(*KEY, "abc")}
+
+    assert mine.take((*KEY, "abc")) is None
+    assert mine.kept == frozenset()
+    assert ConversationLock(tmp_path).take((*KEY, "abc")) == os.getpid()
+    assert ConversationLock(tmp_path).take((*KEY, "xyz")) is None  # let go by the take
+
+
+def test_close_lets_every_one_go(tmp_path):
+    mine = ConversationLock(tmp_path)
+    mine.take((*KEY, "abc"))
+    mine.keep()
+    mine.take((*KEY, "xyz"))
+
+    mine.close()
+
+    theirs = ConversationLock(tmp_path)
+    assert theirs.take((*KEY, "abc")) is None
+    assert theirs.take((*KEY, "xyz")) is None
+
+
+def test_nothing_held_keeps_nothing(tmp_path):
+    assert ConversationLock(tmp_path).keep() is None
