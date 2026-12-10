@@ -25,8 +25,17 @@ Then ``start``, the one entry for an instance's first run, whoever starts it
   ``<instance>#1``, under the caller's run; a turn's first run is numbered
   past the instances its conversation's store keeps, which ``stored`` says
   once per conversation per turn) and reports its ``AGENT_RUN``
-  ``started``: the title, the call, the brief, who started it,
-  ``blocking``;
+  ``started``: the title, the call, the brief, who started it, and its
+  mode (``mode_for``: ``background`` only for the root's delegation, as its
+  per-call choice, its type or the policy says; else ``blocking``);
+- for a background run, returns the start result at once (``running``, or
+  ``queued`` with ``BACKGROUND_QUEUED_NOTE`` when the conversation's
+  ``background_slots`` are all taken) and hands the run to a task of its own
+  (its owner, ``_own``), in a context made for it (``_open_background``): a
+  turn's span of its own, its own events (``RunEvents``, ``run_events``) as
+  its reporter, the manager's context (``background_context``) and no
+  caller, so its turn's end and Ctrl+C never reach it; the owner ends it as
+  below, and a release ends it ``interrupted`` (``interrupt_background``);
 - runs it through the backend's hook (``BaseWorkflowManager._run_agent``) in
   an asyncio task of its own, in which the run is the active run
   (``get_active_run``) and no tool call is (``get_active_tool_call``): the
@@ -120,6 +129,8 @@ the run works. A run ends:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -130,7 +141,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -181,8 +192,10 @@ from agentic_cli.workflow.agents.runs import (
     AgentRuns,
     InstanceRecord,
     result_head,
+    run_instance,
     run_title,
 )
+from agentic_cli.workflow.agents.run_events import RunEvents
 from agentic_cli.workflow.agents.slots import NEW, Slot, SlotPool
 from agentic_cli.workflow.agents.spawn import (
     AGENT_SOURCE,
@@ -199,9 +212,11 @@ from agentic_cli.workflow.events import WorkflowEvent
 from agentic_cli.workflow.sessions import (
     RunRef,
     SessionRef,
+    close_turn_scope,
     count_run_this_turn,
     current_turn_scope,
     get_active_turn,
+    open_turn_scope,
     release_run_this_turn,
     reset_active_turn,
     runs_this_turn,
@@ -225,6 +240,12 @@ _MAX_LOGGED_ERROR = 500
 RUNS_PER_TURN_ERROR = (
     "This turn has already started {limit} sub-agent runs, the most one turn may start. "
     "Answer with what you have."
+)
+#: The note of a background start past ``SubAgentPolicy.max_background`` (the
+#: number): it is ``queued``, and starts by itself.
+BACKGROUND_QUEUED_NOTE = (
+    "{limit} agents are already running in the background (the limit); this one starts "
+    "when one of them finishes."
 )
 
 
@@ -584,6 +605,17 @@ class _Working:
                 self.say(RUN_RUNNING)
 
 
+@dataclass
+class _Background:
+    """A background run while it works: the task that owns it (``_own``), the
+    run's own task (what an interrupt cancels) and its events."""
+
+    ref: RunRef
+    owner: asyncio.Task[None]
+    inner: asyncio.Task[RunAnswer]
+    events: RunEvents
+
+
 #: The run at work in this task (``_in_run`` sets it in the run's own task,
 #: whose copies its tool calls run in); None in the root's own work.
 _working: ContextVar[_Working | None] = ContextVar("agentic_cli_working_run", default=None)
@@ -671,6 +703,11 @@ class Delegations:
             gives them (``BaseWorkflowManager._agent_tool_names``), asked
             only for a call that names ``tools`` and for a follow-up of a
             narrowed instance. None: the names of the type's configured tools.
+        background_context: Called in the context a background run's owner
+            task runs in, as the run starts: sets there what the manager gives
+            it (``BaseWorkflowManager._background_context``: its settings and
+            services, and no input callback). Must not raise. None: nothing
+            more than the run's own span, reporter and conversation.
     """
 
     def __init__(
@@ -684,6 +721,7 @@ class Delegations:
         stored: StoredInstances | None = None,
         open_calls: OpenCalls | None = None,
         tool_names: ToolNames | None = None,
+        background_context: Callable[[], None] | None = None,
     ) -> None:
         self._runs = runs
         self.policy = policy
@@ -716,6 +754,15 @@ class Delegations:
         # Each conversation's working slots, made on first use and kept: a
         # slot lent while its run waits must come back to the pool it left.
         self._pools: dict[SessionRef | None, SlotPool] = {}
+        # The same for its background trees (``max_background``).
+        self._background_pools: dict[SessionRef | None, SlotPool] = {}
+        self._background_context = background_context
+        self._on_background_end: Callable[[SessionRef | None, RunRef], None] | None = None
+        # The background runs at work, by (conversation, run id), and the
+        # events of each instance's latest background run, by (conversation,
+        # instance), with that run's id.
+        self._background: dict[tuple[SessionRef | None, str], _Background] = {}
+        self._run_events: dict[tuple[SessionRef | None, str], tuple[str, RunEvents]] = {}
 
     def slots(self, conversation: SessionRef | None) -> SlotPool:
         """``conversation``'s working slots: ``policy.max_active`` of them, made on first use."""
@@ -723,6 +770,52 @@ class Delegations:
         if pool is None:
             pool = self._pools[conversation] = SlotPool(self.policy.max_active)
         return pool
+
+    def background_slots(self, conversation: SessionRef | None) -> SlotPool:
+        """``conversation``'s background slots: ``policy.max_background`` of them, made on first use.
+
+        Background runs and every run under them work in these, never in
+        ``slots``: a background tree waits for no blocking run, and the
+        reverse.
+        """
+        pool = self._background_pools.get(conversation)
+        if pool is None:
+            pool = self._background_pools[conversation] = SlotPool(self.policy.max_background)
+        return pool
+
+    def background_tree(self, conversation: SessionRef | None) -> frozenset[str]:
+        """The run ids of ``conversation``'s working background runs and every run under them.
+
+        What a turn's end leaves working (``AgentRuns.interrupt_open``'s
+        ``spare``): their own task ends them. Empty once every background
+        run has ended.
+        """
+        tree = {run for (owner, run) in self._background if owner == conversation}
+        if not tree:
+            return frozenset()
+        # In start order: a run's parent is met before it.
+        for record in self._runs.records(conversation):
+            if record.status not in RUN_END_STATUSES and record.ref.parent_run in tree:
+                tree.add(record.ref.run or "")
+        return frozenset(tree)
+
+    def run_events(self, conversation: SessionRef | None, run: str) -> RunEvents | None:
+        """The events of the background run ``run`` of ``conversation``, while it
+        works and after its end, until its instance's next background run;
+        None for any other run."""
+        kept = self._run_events.get((conversation, run_instance(run)))
+        if kept is None or kept[0] != run:
+            return None
+        return kept[1]
+
+    def on_background_end(
+        self, callback: Callable[[SessionRef | None, RunRef], None] | None
+    ) -> None:
+        """Tell ``callback`` (its conversation, the run) each time a background
+        run's end is recorded; None: no one. One callback at a time: a later
+        one replaces it. A callback that raises is logged
+        (``background_end_callback_failed``) and changes nothing."""
+        self._on_background_end = callback
 
     @property
     def types(self) -> Mapping[str, AgentConfig]:
@@ -877,6 +970,10 @@ class Delegations:
     async def start(self, request: StartRequest) -> Delegated:
         """Run a first run of ``request.agent_type`` to its end; its envelope.
 
+        A background run (``mode_for``: the root's delegation, never the
+        user's start) returns the start result at once instead, its run
+        owned by a task of its own (``_in_background``).
+
         A call past the runs its turn may start (when ``request.counted``) is
         the error result, and nothing else happens. Otherwise the run is named
         (its instance ``<type>-<n>``, numbered past the stored instances, and
@@ -915,20 +1012,30 @@ class Delegations:
                 raise
             ref = self._runs.run_for(conversation, request.caller, request.call_id, config.name)
             brief = request.brief
-            self._emit(WorkflowEvent.agent_run(
+            # The user's start streams in its view: never in the background.
+            mode = BLOCKING if request.started_by == USER else self.mode_for(
+                config, root=request.caller is None or request.caller.is_root,
+                requested=request.background,
+            )
+            started = WorkflowEvent.agent_run(
                 ref, RUN_STARTED, call_id=request.call_id, title=run_title(brief.title),
-                brief=brief.fields(), started_by=request.started_by, mode=BLOCKING,
+                brief=brief.fields(), started_by=request.started_by, mode=mode,
                 inherit_context=config.inherit_context, continuable=config.continuable,
                 tools=sorted(request.tools) if request.tools is not None else None,
                 model=request.model, based_on=based_on,
-            ))
-            return await self._run(
-                ref, config, conversation, request.call_id,
+            )
+            self._emit(started)
+            run: dict[str, Any] = dict(
                 message=task_message(brief, inherit=config.inherit_context),
                 state=request.state,
                 history=request.history if config.inherit_context else None,
                 tools=request.tools, model=request.model, based_on=based_on,
             )
+            if mode == BACKGROUND:
+                return self._in_background(
+                    ref, config, conversation, request.call_id, started, **run
+                )
+            return await self._run(ref, config, conversation, request.call_id, **run)
 
     def startable_by_user(self) -> tuple[str, ...]:
         """The types the user may start (``/agent new``), in config order.
@@ -1415,12 +1522,16 @@ class Delegations:
         return PARENT_CAUSE if self._parent_stopped(conversation, run) else None
 
     def forget(self, conversation: SessionRef) -> None:
-        """Forget ``conversation`` (it was deleted): its working slots, the messages
+        """Forget ``conversation`` (it was deleted): its working and background slots, its
+        background runs' events, the messages
         kept unread and the closes waiting for its runs' ends, and that its
         store was read, so a conversation of its id asks its store again."""
         self._numbered.pop(conversation, None)
         self._numbering.pop(conversation, None)
         self._pools.pop(conversation, None)
+        self._background_pools.pop(conversation, None)
+        for key in [k for k in self._run_events if k[0] == conversation]:
+            del self._run_events[key]
         for held in (self._unread, self._closing):
             for key in [k for k in held if k[0] == conversation]:
                 del held[key]
@@ -1678,6 +1789,51 @@ class Delegations:
         the caller's slot lent while it waits. ``tools`` and ``model`` are
         the instance's, ``based_on`` a general-purpose one's.
         """
+        control, inner, ended = self._launch(
+            ref, config, conversation, call_id,
+            message=message, state=state, history=history, follow_up=follow_up,
+            tools=tools, model=model, based_on=based_on,
+        )
+        caller = _working.get()
+        try:
+            if caller is None:
+                return await self._finished(ref, call_id, inner, control, conversation)
+            # The caller waits: its slot works for another run meanwhile.
+            caller.children.add(ref.run or "")
+            try:
+                async with caller.pool.lent(caller.slot):
+                    return await self._finished(ref, call_id, inner, control, conversation)
+            finally:
+                caller.children.discard(ref.run or "")
+        finally:
+            ended.set()
+
+    def _launch(
+        self,
+        ref: RunRef,
+        config: AgentConfig,
+        conversation: SessionRef | None,
+        call_id: str | None,
+        *,
+        message: str,
+        state: Mapping[str, Any],
+        history: Callable[[], Any] | None,
+        follow_up: bool = False,
+        tools: frozenset[str] | None = None,
+        model: str | None = None,
+        based_on: str | None = None,
+        context: contextvars.Context | None = None,
+        held: list[Slot] | None = None,
+    ) -> tuple[RunControl, asyncio.Task[RunAnswer], asyncio.Event]:
+        """Make ``ref``'s run's control and its task, at once; the control, the task
+        and the event its end sets.
+
+        One synchronous step, so from here on the run is working: a stop, a
+        steer or an interrupt finds its control and its task. ``context`` is
+        the task's (a background run's own: ``_open_background``), else a
+        copy of the caller's; ``held`` the slot a background start took for
+        it (empty: none was free), which its task takes.
+        """
         control = RunControl(
             ref, self._limits(config), side_tokens=self._side_tokens(conversation, ref),
             tools=tools,
@@ -1689,38 +1845,148 @@ class Delegations:
             self._in_run(
                 ref, config, conversation, call_id, control,
                 message=message, state=state, history=history, follow_up=follow_up,
-                model=model, based_on=based_on,
+                model=model, based_on=based_on, background=held is not None, held=held,
             ),
             name=f"agent run {ref.run}",
+            context=context,
         )
         control.bind(inner)
         key = (conversation, ref.run or "")
         self._controls[key] = control
         ended = self._ends[key] = asyncio.Event()
-        caller = _working.get()
+        return control, inner, ended
 
-        async def ended_run() -> Delegated:
-            # As the run ends, before its caller waits for its slot back: a
-            # follow-up then starts with the messages this run did not store.
-            try:
-                return await self._ended(ref, call_id, inner, control)
-            finally:
-                self._controls.pop(key, None)
-                self._ends.pop(key, None)
-                self._keep_unread(conversation, ref.instance, control.unstored())
+    async def _finished(
+        self,
+        ref: RunRef,
+        call_id: str | None,
+        inner: asyncio.Task[RunAnswer],
+        control: RunControl,
+        conversation: SessionRef | None,
+    ) -> Delegated:
+        """The run's end (``_ended``), then its control let go.
 
+        As the run ends, before its caller waits for its slot back: a
+        follow-up then starts with the messages this run did not store.
+        """
+        key = (conversation, ref.run or "")
         try:
-            if caller is None:
-                return await ended_run()
-            # The caller waits: its slot works for another run meanwhile.
-            caller.children.add(ref.run or "")
-            try:
-                async with caller.pool.lent(caller.slot):
-                    return await ended_run()
-            finally:
-                caller.children.discard(ref.run or "")
+            return await self._ended(ref, call_id, inner, control)
         finally:
+            self._controls.pop(key, None)
+            self._ends.pop(key, None)
+            self._keep_unread(conversation, ref.instance, control.unstored())
+
+    def _in_background(
+        self,
+        ref: RunRef,
+        config: AgentConfig,
+        conversation: SessionRef | None,
+        call_id: str | None,
+        started: WorkflowEvent,
+        **run: Any,
+    ) -> Delegated:
+        """Hand ``ref``'s run, started and reported, to a task of its own; the start result.
+
+        The run takes a background slot now when one is free (``queued``
+        otherwise, with the note: it waits for one in its task, and starts
+        by itself). Its owner task (``_own``) and its own task run in a
+        context made for it (``_open_background``): a turn's span of its own,
+        its events (``RunEvents``, which hold its start) as its reporter, the
+        manager's context, no caller. Nothing the caller does later (its
+        turn's end, a Ctrl+C) reaches it; a release interrupts it
+        (``interrupt_background``).
+        """
+        pool = self.background_slots(conversation)
+        slot = pool.try_acquire()
+        held = [slot] if slot is not None else []
+        events = RunEvents()
+        events.report(started)
+        self._run_events[(conversation, ref.instance)] = (ref.run or "", events)
+        context = contextvars.copy_context()
+        scope = context.run(self._open_background, conversation, events)
+        control, inner, ended = self._launch(
+            ref, config, conversation, call_id, context=context.copy(), held=held, **run
+        )
+        owner = asyncio.create_task(
+            self._own(ref, call_id, conversation, inner, control, ended, held, events, scope),
+            name=f"background run {ref.run}",
+            context=context,
+        )
+        owner.add_done_callback(functools.partial(_owner_done, ref))
+        self._background[(conversation, ref.run or "")] = _Background(ref, owner, inner, events)
+        logger.info("subagent_background_started", run=ref.run, queued=slot is None)
+        result: dict[str, Any] = {
+            "success": True, "agent": ref.instance, "run": ref.run, "status": RUN_RUNNING,
+        }
+        if slot is None:
+            result["status"] = RUN_QUEUED
+            result["note"] = BACKGROUND_QUEUED_NOTE.format(limit=pool.size)
+        return Delegated(result=result, state={}, run=ref)
+
+    def _open_background(self, conversation: SessionRef | None, events: RunEvents) -> Token:
+        """Make this context a background run's (run in the one its owner task gets).
+
+        Its conversation; no run, tool call or working caller; ``events`` as
+        its reporter (``live_events.report`` reaches them); the manager's
+        context (``background_context``); and a turn's span of its own
+        (``open_turn_scope``): ``turn_has_ended`` is False in it until the
+        run ends, its tree's runs count there (``max_runs_per_turn``), and
+        its stored instances are read once for it.
+
+        Returns:
+            The span's token, which the owner task closes as the run ends.
+        """
+        set_active_turn(conversation)
+        set_active_run(None)
+        set_active_tool_call(None)
+        _working.set(None)
+        live_events.set_reporter(events)
+        if self._background_context is not None:
+            self._background_context()
+        return open_turn_scope(background=True)
+
+    async def _own(
+        self,
+        ref: RunRef,
+        call_id: str | None,
+        conversation: SessionRef | None,
+        inner: asyncio.Task[RunAnswer],
+        control: RunControl,
+        ended: asyncio.Event,
+        held: list[Slot],
+        events: RunEvents,
+        scope: Token,
+    ) -> None:
+        """A background run's owner task: its end, recorded here, then let go.
+
+        Waits for the run's own task and ends the run as it went
+        (``_finished``: no caller, so nothing but this task's own cancel
+        ends it with a caller's). Then the slot its start took and its task
+        never claimed goes back, it is no longer working (``background_tree``),
+        its events end, its span closes, and its end is told to
+        ``on_background_end``'s callback.
+        """
+        key = (conversation, ref.run or "")
+        try:
+            await self._finished(ref, call_id, inner, control, conversation)
+        finally:
+            if held:
+                self.background_slots(conversation).release(held.pop())
+            self._background.pop(key, None)
             ended.set()
+            events.close()
+            close_turn_scope(scope)
+        callback = self._on_background_end
+        if callback is not None:
+            try:
+                callback(conversation, ref)
+            except Exception as error:  # noqa: BLE001 - an app's callback never fails a run
+                logger.warning(
+                    "background_end_callback_failed", run=ref.run,
+                    error=truncate(f"{type(error).__name__}: {error}", _MAX_LOGGED_ERROR),
+                )
+                logger.debug("background_end_callback_failed", exc_info=error)
 
     def control(self, run: RunRef | None) -> RunControl | None:
         """The control of ``run`` while it works, in the active turn's conversation; else None.
@@ -1877,16 +2143,22 @@ class Delegations:
         follow_up: bool,
         model: str | None = None,
         based_on: str | None = None,
+        background: bool = False,
+        held: list[Slot] | None = None,
     ) -> RunAnswer:
         """The run, in its own task: the active run, and no tool call active.
 
-        The task's context is a copy of its caller's, so what this sets stays
-        here. An inheriting type's history is read here, once. The hook runs
-        in a working slot of the conversation's pool, the run ``queued``
-        while it waits for one; the slot goes back at the run's end, to its
-        caller when the caller waits on it alone (``SlotPool.hand_back``).
-        The run's time limit runs from when its hook starts
-        (``RunControl.timing``), not while it waits for its slot.
+        The task's context is a copy of its caller's (a background run's:
+        its own), so what this sets stays here. An inheriting type's history
+        is read here, once. The hook runs in a working slot, the run
+        ``queued`` while it waits for one: of its caller's pool (a run under
+        a background run works in the background slots, as its caller does),
+        else of the conversation's background slots for a background run
+        (``background``; the slot its start took is in ``held``), else of its
+        working slots. The slot goes back at the run's end, to its caller
+        when the caller waits on it alone (``SlotPool.hand_back``). The run's
+        time limit runs from when its hook starts (``RunControl.timing``),
+        not while it waits for its slot.
         """
         caller = _working.get()
         set_active_run(ref)
@@ -1904,11 +2176,18 @@ class Delegations:
             model=model,
             based_on=based_on,
         )
-        pool = self.slots(conversation)
-        queued = pool.free == 0
+        if caller is not None:
+            pool = caller.pool
+        elif background:
+            pool = self.background_slots(conversation)
+        else:
+            pool = self.slots(conversation)
+        slot = held.pop() if held else None
+        queued = slot is None and pool.free == 0
         if queued:
             self._emit(WorkflowEvent.agent_run(ref, RUN_QUEUED, call_id=call_id))
-        slot = await pool.acquire(NEW)
+        if slot is None:
+            slot = await pool.acquire(NEW)
         try:
             if queued:
                 self._emit(WorkflowEvent.agent_run(ref, RUN_RUNNING, call_id=call_id))
@@ -2147,6 +2426,20 @@ def _as_turn(conversation: SessionRef | None) -> Iterator[None]:
         yield
     finally:
         reset_active_turn(token)
+
+
+def _owner_done(ref: RunRef, owner: asyncio.Task[None]) -> None:
+    """Log a background run's owner task that ended otherwise than it should: never lost."""
+    if owner.cancelled():
+        logger.debug("background_run_cancelled", run=ref.run)
+        return
+    error = owner.exception()
+    if error is not None:
+        logger.warning(
+            "background_run_failed", run=ref.run,
+            error=truncate(f"{type(error).__name__}: {error}", _MAX_LOGGED_ERROR),
+        )
+        logger.debug("background_run_failed", exc_info=error)
 
 
 def _caller_cancelling() -> bool:

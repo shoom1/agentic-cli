@@ -148,14 +148,17 @@ class _TurnScope:
     active turn alone (the same ``SessionRef`` before and after) cannot tell
     such a task that the turn it came from is over, this can. It also counts
     the sub-agent runs the turn starts, at any depth (``runs_this_turn``):
-    a run's own task shares its turn's span.
+    a run's own task shares its turn's span. A background run's span is a
+    turn of its own for its limits (``background``): its tree's runs count
+    in it, and it stays open until the run ends.
     """
 
-    __slots__ = ("ended", "runs")
+    __slots__ = ("ended", "runs", "background")
 
-    def __init__(self) -> None:
+    def __init__(self, *, background: bool = False) -> None:
         self.ended = False
         self.runs = 0
+        self.background = background
 
 
 _turn_scope: ContextVar["_TurnScope | None"] = ContextVar(
@@ -163,13 +166,16 @@ _turn_scope: ContextVar["_TurnScope | None"] = ContextVar(
 )
 
 
-def open_turn_scope() -> Token:
+def open_turn_scope(*, background: bool = False) -> Token:
     """Begin a turn's span in this context (``BaseWorkflowManager._workflow_context``).
+
+    ``background`` marks the span of a background run, which is a turn of its
+    own for its limits (``in_background_run``).
 
     Returns:
         Token for :func:`close_turn_scope`.
     """
-    return _turn_scope.set(_TurnScope())
+    return _turn_scope.set(_TurnScope(background=background))
 
 
 def close_turn_scope(token: Token) -> None:
@@ -185,6 +191,17 @@ def close_turn_scope(token: Token) -> None:
     _turn_scope.reset(token)
     if scope is not None:
         scope.ended = True
+
+
+def in_background_run() -> bool:
+    """Whether this context is a background run's span.
+
+    That span is a turn of its own for the limits, not one of the
+    conversation's turns: what it reports to the usage ledger carries no
+    turn number.
+    """
+    scope = _turn_scope.get()
+    return scope is not None and scope.background
 
 
 def runs_this_turn() -> int | None:

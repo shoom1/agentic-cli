@@ -1513,7 +1513,8 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
             logger.debug("left_open_calls_answered", count=sum(
                 len(event.content.parts) for event in answers
             ))
-        self._open_calls.clear(get_active_turn())
+        active = get_active_turn()
+        self._open_calls.clear(active, spare=self._background_instances(active))
         return session
 
     async def _answer_unsealed(self, ref: SessionRef) -> None:
@@ -1543,7 +1544,7 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
                 "unsealed_calls_not_answered", error_type=type(error).__name__, exc_info=error,
             )
         finally:
-            self._open_calls.clear(ref)
+            self._open_calls.clear(ref, spare=self._background_instances(ref))
 
     def _seed_outside_content(self, ref: SessionRef, session: Session) -> dict[str, Any]:
         """Seed the marks from the session's state; the state delta a turn writes.
@@ -1717,9 +1718,9 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
                     self._open_calls.cancelled(ref)
                     await asyncio.shield(self._answer_unsealed(ref))
                 elif failure is None:
-                    self._open_calls.clear(ref)
+                    self._open_calls.clear(ref, spare=self._background_instances(ref))
                 else:
-                    self._open_calls.failed(ref)
+                    self._open_calls.failed(ref, spare=self._background_instances(ref))
 
         # Drain any remaining LLM events after processing completes
         if self._llm_logging_plugin:

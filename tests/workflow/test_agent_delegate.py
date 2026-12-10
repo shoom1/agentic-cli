@@ -89,6 +89,7 @@ from agentic_cli.workflow.sessions import (
     runs_this_turn,
     set_active_tool_call,
     set_active_turn,
+    turn_has_ended,
 )
 from agentic_cli.workflow.usage import (
     PURPOSE_SUBAGENT,
@@ -3929,6 +3930,205 @@ class TestTheMode:
         )
         assert "background" in made.task_offer("lead", 0).parameters["properties"]
         assert "background" not in made.task_offer("writer", 1).parameters["properties"]
+
+
+#: The coordinator's researcher, and the middle's leaf, run in the background.
+IN_BACKGROUND = {
+    **TYPES,
+    "researcher": AgentConfig(name="researcher", prompt="p", description="Finds.",
+                              background=True),
+    "leaf": AgentConfig(name="leaf", prompt="p", description="Looks up.", background=True),
+}
+#: The start result over the limit of one background run.
+QUEUED_NOTE = (
+    "1 agents are already running in the background (the limit); this one starts when "
+    "one of them finishes."
+)
+
+
+def kept(made: Delegations, run: str) -> list[tuple[str, str]]:
+    """What a background run's events kept of its runs: (instance, status)."""
+    events = made.run_events(CONVERSATION, run)
+    assert events is not None
+    return [
+        (e.run.instance, e.metadata["status"]) for e in events.history()
+        if e.type is EventType.AGENT_RUN
+    ]
+
+
+class TestABackgroundStart:
+    """Spec 5.1 and 10.1: the root's delegation to a type that runs in the
+    background returns the start result at once, and a task of its own (its
+    owner) runs the run after the turn: a turn's span of its own, its own
+    events, the manager's context, and its end told once recorded."""
+
+    async def test_the_start_result_at_once_and_the_run_after_its_turn(self):
+        hook = Holding()
+        runs = AgentRuns()
+        made = delegations(hook, runs=runs, types=IN_BACKGROUND)
+
+        turn = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(turn.task, 5)  # the turn ends while the run works
+
+        assert turn.result.result == {
+            "success": True, "agent": "researcher-1", "run": "researcher-1#1",
+            "status": RUN_RUNNING,
+        }
+        assert turn.of("researcher-1") == [RUN_STARTED]
+        assert turn.events[0].metadata["mode"] == BACKGROUND
+        await until(lambda: hook.working == ["researcher-1"])
+        (record,) = runs.records(CONVERSATION)
+        assert (record.mode, record.status) == (BACKGROUND, RUN_RUNNING)
+        assert made.background_tree(CONVERSATION) == {"researcher-1#1"}
+        assert made.background_slots(CONVERSATION).free == 3
+
+        hook.go["researcher-1"].set()
+        await until(lambda: not made.background_tree(CONVERSATION))
+
+        assert (record.status, record.result) == (RUN_COMPLETED, "researcher-1 done.")
+        assert kept(made, "researcher-1#1") == [
+            ("researcher-1", RUN_STARTED), ("researcher-1", RUN_COMPLETED),
+        ]
+        assert made.run_events(CONVERSATION, "researcher-1#1").ended is True
+        assert made.background_slots(CONVERSATION).free == 4
+        assert made.slots(CONVERSATION).free == 4
+
+    async def test_its_task_is_a_turn_of_its_own_in_the_managers_context(self):
+        seen: dict[str, Any] = {}
+        prepared: list[SessionRef | None] = []
+
+        async def hook(run: AgentRun) -> RunAnswer:
+            seen.update(
+                ended=turn_has_ended(), runs=runs_this_turn(), turn=get_active_turn(),
+                reporter=live_events.current(), run=get_active_run(),
+            )
+            return RunAnswer(text="ok")
+
+        made = delegations(
+            hook, types=IN_BACKGROUND,
+            background_context=lambda: prepared.append(get_active_turn()),
+        )
+        turn = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(turn.task, 5)
+        await until(lambda: not made.background_tree(CONVERSATION))
+
+        assert seen["ended"] is False  # its span is open while it works
+        assert seen["runs"] == 0  # its tree's runs count there; the start counted in the turn
+        assert seen["turn"] == CONVERSATION
+        assert seen["reporter"] is made.run_events(CONVERSATION, "researcher-1#1")
+        assert seen["run"].run == "researcher-1#1"
+        assert prepared == [CONVERSATION]
+
+    async def test_starts_in_one_answer_past_the_limit_are_queued_and_start_by_themselves(
+        self,
+    ):
+        hook = Holding()
+        made = delegations(hook, types=IN_BACKGROUND, policy=SubAgentPolicy(max_background=1))
+
+        turn = Turn(lambda: asyncio.gather(
+            made.delegate(request(call_id="c1")), made.delegate(request(call_id="c2")),
+        ))
+        await asyncio.wait_for(turn.task, 5)
+
+        assert [one.result for one in turn.result] == [
+            {"success": True, "agent": "researcher-1", "run": "researcher-1#1",
+             "status": RUN_RUNNING},
+            {"success": True, "agent": "researcher-2", "run": "researcher-2#1",
+             "status": RUN_QUEUED, "note": QUEUED_NOTE},
+        ]
+        await until(lambda: hook.working == ["researcher-1"])
+        assert made.background_slots(CONVERSATION).waiting == 1
+        hook.go["researcher-1"].set()
+        await until(lambda: hook.working == ["researcher-1", "researcher-2"])
+        hook.go["researcher-2"].set()
+        await until(lambda: not made.background_tree(CONVERSATION))
+        assert kept(made, "researcher-2#1") == [
+            ("researcher-2", RUN_STARTED), ("researcher-2", RUN_QUEUED),
+            ("researcher-2", RUN_RUNNING), ("researcher-2", RUN_COMPLETED),
+        ]
+        assert made.background_slots(CONVERSATION).free == 1
+
+    async def test_a_sub_agents_delegation_to_it_is_blocking(self):
+        hook, asked = answering()
+        runs = AgentRuns()
+        made = delegations(hook, runs=runs, types=IN_BACKGROUND)
+
+        result, _ = await delegated(
+            made, request(LEAF, caller=at(1), caller_agent="middle", call_id="m1")
+        )
+
+        assert result.result["status"] == RUN_COMPLETED
+        assert [(r.ref.run, r.mode) for r in runs.records(CONVERSATION)] == [
+            ("leaf-1#1", BLOCKING),
+        ]
+        assert made.background_tree(CONVERSATION) == frozenset()
+
+    async def test_its_end_is_told_once_recorded(self):
+        runs = AgentRuns()
+        told: list[tuple[SessionRef | None, str | None, str]] = []
+        made = delegations(answering()[0], runs=runs, types=IN_BACKGROUND)
+        made.on_background_end(
+            lambda conversation, ref: told.append(
+                (conversation, ref.run, runs.record(conversation, ref.run).status)
+            )
+        )
+
+        turn = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(turn.task, 5)
+        await until(lambda: not made.background_tree(CONVERSATION))
+
+        assert told == [(CONVERSATION, "researcher-1#1", RUN_COMPLETED)]
+
+    async def test_a_failing_end_callback_is_logged_and_the_run_still_ends(self):
+        from structlog.testing import capture_logs
+
+        made = delegations(answering()[0], types=IN_BACKGROUND)
+
+        def fails(conversation: SessionRef | None, ref: RunRef) -> None:
+            raise RuntimeError("the app's callback broke")
+
+        made.on_background_end(fails)
+        with capture_logs() as logs:
+            turn = Turn(lambda: made.delegate(request()))
+            await asyncio.wait_for(turn.task, 5)
+            await until(lambda: not made.background_tree(CONVERSATION))
+
+        (failed,) = [
+            log for log in logs
+            if log["event"] == "background_end_callback_failed" and log["log_level"] == "warning"
+        ]
+        assert (failed["run"], failed["error"]) == (
+            "researcher-1#1", "RuntimeError: the app's callback broke",
+        )
+        assert made.background_slots(CONVERSATION).free == 4
+
+    async def test_it_blocks_no_event_loop(self):
+        hook = Holding()
+        made = delegations(hook, types=IN_BACKGROUND)
+        with no_blocking_calls():
+            turn = Turn(lambda: made.delegate(request()))
+            await asyncio.wait_for(turn.task, 5)
+            hook.go["researcher-1"].set()
+            await until(lambda: not made.background_tree(CONVERSATION))
+
+
+class TestTheBackgroundPool:
+    """``background_slots``: ``max_background`` slots per conversation, apart
+    from ``slots``; made on first use and kept until the conversation is
+    forgotten."""
+
+    def test_its_size_and_that_it_is_kept(self):
+        made = delegations(answering()[0], policy=SubAgentPolicy(max_background=2))
+        pool = made.background_slots(CONVERSATION)
+        assert (pool.size, pool.free) == (2, 2)
+        assert made.background_slots(CONVERSATION) is pool
+        assert made.slots(CONVERSATION) is not pool
+
+    def test_forgotten_with_its_conversation(self):
+        made = delegations(answering()[0])
+        pool = made.background_slots(CONVERSATION)
+        made.forget(CONVERSATION)
+        assert made.background_slots(CONVERSATION) is not pool
 
 
 class TestTheOffersWarning:

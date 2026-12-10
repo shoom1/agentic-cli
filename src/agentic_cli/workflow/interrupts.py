@@ -59,7 +59,7 @@ import asyncio
 import enum
 import re
 import uuid
-from collections.abc import Container
+from collections.abc import Collection, Container
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -379,32 +379,37 @@ class OpenCalls:
         self._stopped = {stopped for stopped in self._stopped if stopped[0] != key}
         self._causes = {k: v for k, v in self._causes.items() if k[0] != key}
 
-    def clear(self, key: Any) -> None:
+    def clear(self, key: Any, *, spare: Collection[str] = frozenset()) -> None:
         """Forget conversation ``key``'s calls: its turn ended with every one answered.
 
         A sub-agent instance whose run was stopped keeps its calls until its
         next run takes the stop (``take_cancel(instance=)``): that run
-        answers them.
+        answers them. So do the instances in ``spare``, the ones working in
+        the background: their runs go on after the turn.
         """
-        self._forget(key, self._finished, self._asking)
+        self._forget(key, self._finished, self._asking, spare=spare)
         kept = self._stopped
         self._causes = {
             k: v for k, v in self._causes.items() if k[0] != key or k in kept
         }
 
-    def failed(self, key: Any) -> None:
+    def failed(self, key: Any, *, spare: Collection[str] = frozenset()) -> None:
         """The turn of conversation ``key`` failed: its next turn answers its calls.
 
         The finished ones keep their results; the others are answered
         ``INTERRUPTED``, one that waited at its prompt too, since the user
         did not cancel it. A stopped sub-agent instance's calls keep their
-        marks, as ``clear`` keeps them.
+        marks, as ``clear`` keeps them, and so does an instance in ``spare``.
         """
-        self._forget(key, self._asking)
+        self._forget(key, self._asking, spare=spare)
 
-    def _forget(self, key: Any, *held: dict[Any, Any]) -> None:
-        """Drop conversation ``key``'s entries in ``held``, but a stopped instance's."""
+    def _forget(
+        self, key: Any, *held: dict[Any, Any], spare: Collection[str] = frozenset()
+    ) -> None:
+        """Drop conversation ``key``'s entries in ``held``, but a stopped
+        instance's and the ``spare`` instances'."""
         kept = {instance for conversation, instance in self._stopped if conversation == key}
+        kept |= set(spare)
         for entries in held:
             marks = entries.pop(key, None)
             if marks is None:

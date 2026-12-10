@@ -682,6 +682,15 @@ class Crew:
         """The conversation's working slots (``Delegations.slots``)."""
         return self.manager._delegations.slots(self.conversation)
 
+    def background_slots(self) -> SlotPool:
+        """The conversation's background slots (``Delegations.background_slots``)."""
+        return self.manager._delegations.background_slots(self.conversation)
+
+    def background(self) -> frozenset[str]:
+        """The runs working in the conversation's background trees
+        (``Delegations.background_tree``): empty once every one has ended."""
+        return self.manager._delegations.background_tree(self.conversation)
+
     def recorded(self, call_id: str, run: str | None = None) -> bool:
         """Whether the record holds ``call_id`` of ``run`` (None: the root's
         own call) as finished: its result is kept for a stop to answer with."""
@@ -8618,3 +8627,222 @@ class TestTheBackgroundOffer:
             ("writer-1#1", "blocking", RUN_COMPLETED), ("checker-1#1", "blocking", RUN_COMPLETED),
         ]
         assert envelope_read(crew.results_read("writer")["w1"])["result"] == "Checked."
+
+
+def texts_of(events: list[WorkflowEvent]) -> list[str]:
+    """The turn's ``TEXT`` events, as text."""
+    return [e.content for e in events if e.type is EventType.TEXT]
+
+
+def started_result(instance: str, status: str = RUN_RUNNING, **more: str) -> dict[str, Any]:
+    """The start result of ``instance``'s first run (spec 5.1)."""
+    return {"success": True, "agent": instance, "run": f"{instance}#1", "status": status, **more}
+
+
+def background_team(**researcher: Any) -> list[AgentConfig]:
+    """A coordinator, and a researcher that runs in the background and may hold."""
+    return [
+        agent("coordinator", sub_agents=("researcher",), tools=(contract_block,)),
+        agent("researcher", tools=(contract_lookup, contract_hold, contract_block,
+                                   contract_bring_outside_content),
+              background=True, **researcher),
+    ]
+
+
+class TestABackgroundRun:
+    """Spec 5.1 and 10.1: ``task`` to a type that runs in the background
+    returns the start result at once; the turn ends while the run works, and
+    the run works on, its record ``running``, to its end."""
+
+    async def test_the_start_result_at_once_and_the_run_ends_after_its_turn(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("Found 42.")],
+        )
+
+        with no_blocking_calls():
+            events = await asyncio.wait_for(crew.turn(), 10)
+            await asyncio.wait_for(HELD["started"].wait(), 10)
+
+            assert json.loads(crew.results_read("coordinator")["c1"]) == started_result(
+                "researcher-1"
+            )
+            assert texts_of(events) == ["Started it."]
+            assert [(e.run.instance, e.metadata["status"], e.metadata["mode"])
+                    for e in runs_of(events)] == [("researcher-1", RUN_STARTED, "background")]
+            assert [(r.ref.run, r.mode, r.status) for r in crew.records()] == [
+                ("researcher-1#1", "background", RUN_RUNNING),
+            ]
+            assert crew.instances() == [("researcher-1", "running")]
+            assert (crew.background_slots().free, crew.slots().free) == (3, 4)
+
+            HELD["go"].set()
+            await until(lambda: not crew.background())
+
+        (record,) = crew.records()
+        assert (record.status, record.result, record.error) == (RUN_COMPLETED, "Found 42.", None)
+        assert record.usage  # its tokens, by model, in the conversation's ledger
+        assert {row.turn for row in crew.ledger().rows if row.run == "researcher-1#1"} == {None}
+        assert crew.instances() == [("researcher-1", "idle")]
+        assert (crew.background_slots().free, crew.background_slots().waiting) == (4, 0)
+
+    async def test_a_turn_cancelled_right_after_the_start_leaves_it_working(self, make_crew):
+        """Review Focus 1: Ctrl+C while the root still talks after ``task``
+        returned a start result stops the turn alone."""
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")),
+                         calls(use("contract_block", "c2")), says("[never asked]")],
+            researcher=[calls(use("contract_hold", "r1")), says("Found 42.")],
+        )
+
+        turn = crew.start()
+        try:
+            await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+            await asyncio.wait_for(HELD["started"].wait(), 10)
+        finally:
+            await crew.stop(turn)
+
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_RUNNING),
+        ]
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        (record,) = crew.records()
+        assert (record.status, record.result, record.cancelled_by) == (
+            RUN_COMPLETED, "Found 42.", None,
+        )
+
+    async def test_a_second_turn_while_it_works(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Hello again.")],
+            researcher=[calls(use("contract_lookup", "r1")), calls(use("contract_hold", "r2")),
+                        says("Found 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        second = await asyncio.wait_for(crew.turn("Anything?"), 10)
+
+        assert texts_of(second) == ["Hello again."]
+        assert runs_of(second) == []
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_RUNNING),
+        ]
+        # Its finished call is still recorded, for a stop of it to answer with.
+        assert crew.recorded("r1", run="researcher-1#1")
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        assert crew.records()[0].status == RUN_COMPLETED
+
+    async def test_opening_its_conversation_again_keeps_its_record_working(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("Found 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        await crew.manager.load_session(SESSION, user_id=USER)
+
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_RUNNING),
+        ]
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        assert crew.records()[0].status == RUN_COMPLETED
+
+
+class TestTheBackgroundPool:
+    """Spec 5.5: background runs and every run under them work in
+    ``max_background`` slots of their own; a background start past them is
+    ``queued`` at once and starts by itself when one ends."""
+
+    async def test_a_start_past_the_limit_is_queued_with_the_note(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            subagents=SubAgentPolicy(max_background=2),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1"),
+                               delegate("researcher", "Find Y.", "c2"),
+                               delegate("researcher", "Find Z.", "c3")),
+                         says("Started three.")],
+            researcher=[calls(use("contract_hold", "r1")), calls(use("contract_hold", "r2")),
+                        says("Found."), says("Found."), says("Found.")],
+        )
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: crew.requests("researcher") == 2)
+
+        read = crew.results_read("coordinator")
+        assert [json.loads(read[c]) for c in ("c1", "c2", "c3")] == [
+            started_result("researcher-1"), started_result("researcher-2"),
+            started_result(
+                "researcher-3", RUN_QUEUED,
+                note="2 agents are already running in the background (the limit); this one "
+                     "starts when one of them finishes.",
+            ),
+        ]
+        assert [r.status for r in crew.records()] == [RUN_RUNNING, RUN_RUNNING, RUN_QUEUED]
+        assert (crew.background_slots().free, crew.background_slots().waiting) == (0, 1)
+        assert crew.slots().free == 4
+
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+        assert [r.status for r in crew.records()] == [RUN_COMPLETED] * 3
+        assert crew.requests("researcher") == 5
+        assert (crew.background_slots().free, crew.background_slots().waiting) == (2, 0)
+
+    async def test_a_blocking_run_under_a_background_run(self, make_crew):
+        """Review Focus 5: the leaf takes the background pool (the middle lends
+        it its slot), a turn's end spares it, it counts in the background
+        run's own span (``max_runs_per_turn`` 1: the start took the turn's
+        one), and as it ends its slot goes straight back to the middle, ahead
+        of a background start queued meanwhile."""
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("middle", "checker")),
+             agent("middle", sub_agents=("leaf",), background=True, tools=(contract_whoami,)),
+             agent("leaf", tools=(contract_hold,)),
+             agent("checker", background=True, tools=(contract_whoami,))],
+            subagents=SubAgentPolicy(max_background=1, max_runs_per_turn=1),
+            coordinator=[calls(delegate("middle", "Plan X.", "c1")), says("Started."),
+                         calls(delegate("checker", "Check Y.", "c2")), says("Queued it.")],
+            middle=[calls(delegate("leaf", "Look X up.", "m1")), calls(use("contract_whoami", "w1")),
+                    says("Planned X.")],
+            leaf=[calls(use("contract_hold", "l1")), says("X is 42.")],
+            checker=[calls(use("contract_whoami", "k1")), says("Checked Y.")],
+        )
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        assert (crew.background_slots().free, crew.slots().free) == (0, 4)
+        await asyncio.wait_for(crew.turn("Check Y too."), 10)
+
+        assert json.loads(crew.results_read("coordinator")["c2"]) == started_result(
+            "checker-1", RUN_QUEUED,
+            note="1 agents are already running in the background (the limit); this one "
+                 "starts when one of them finishes.",
+        )
+        assert [(r.ref.run, r.mode, r.status) for r in crew.records()] == [
+            ("middle-1#1", "background", RUN_RUNNING), ("leaf-1#1", "blocking", RUN_RUNNING),
+            ("checker-1#1", "background", RUN_QUEUED),
+        ]
+        assert crew.background() == {"middle-1#1", "leaf-1#1", "checker-1#1"}
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("middle-1#1", RUN_COMPLETED), ("leaf-1#1", RUN_COMPLETED),
+            ("checker-1#1", RUN_COMPLETED),
+        ]
+        assert envelope_read(crew.results_read("middle")["m1"])["result"] == "X is 42."
+        assert crew.records()[0].result == "Planned X."
+        # The middle worked on in its own slot before the queued checker began.
+        assert [(run.instance, call) for run, call in SEEN] == [
+            ("middle-1", "w1"), ("checker-1", "k1"),
+        ]
+        assert (crew.background_slots().free, crew.background_slots().waiting) == (1, 0)

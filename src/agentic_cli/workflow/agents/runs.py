@@ -36,7 +36,7 @@ process that ran it is gone.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
@@ -488,6 +488,7 @@ class AgentRuns:
         conversation: SessionRef | None,
         *,
         usage: Callable[[str], dict[str, dict[str, int]]] | None = None,
+        spare: Collection[str] = frozenset(),
     ) -> list[RunRef]:
         """End ``conversation``'s runs still open as interrupted; the runs ended.
 
@@ -495,12 +496,13 @@ class AgentRuns:
         can tell its consumer any more. ``usage`` gives each run's tokens by
         model, as an end event carries them (the conversation's ledger's
         ``run_usage``). Their instances are left ``idle``, or ``closed`` for
-        a type that is not continuable.
+        a type that is not continuable. ``spare`` names runs left working:
+        the turn's end passes the background trees, whose own task ends them.
         """
         now = datetime.now()
         ended: list[RunRef] = []
         for record in self._records.get(conversation, {}).values():
-            if record.status not in RUN_END_STATUSES:
+            if record.status not in RUN_END_STATUSES and (record.ref.run or "") not in spare:
                 record.status = RUN_INTERRUPTED
                 record.ended = now
                 self._number_end(conversation, record.ref.run or "")

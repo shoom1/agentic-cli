@@ -44,6 +44,7 @@ from agentic_cli.workflow.sessions import (
     SessionRef,
     get_active_run,
     get_active_turn,
+    in_background_run,
     turn_has_ended,
 )
 
@@ -422,7 +423,8 @@ class UsageLedger:
 
         Not another conversation's (a conversation left proposes its
         memories outside its own turns), and not a turn that has ended (a
-        task it started that outlived it: ``turn_has_ended``).
+        task it started that outlived it: ``turn_has_ended``), nor a
+        background run's span.
         """
         turn = get_active_turn()
         return (
@@ -430,6 +432,7 @@ class UsageLedger:
             and turn is not None
             and turn == self.conversation
             and not turn_has_ended()
+            and not in_background_run()
         )
 
     def totals(

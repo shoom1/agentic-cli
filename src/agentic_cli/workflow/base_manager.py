@@ -77,6 +77,7 @@ from agentic_cli.workflow.agents.runs import (
     RUN_END_STATUSES,
     RUN_STARTED,
     AgentRuns,
+    run_instance,
 )
 from agentic_cli.workflow.agents.spawn import GENERAL_PURPOSE, can_have_children
 from agentic_cli.workflow.usage import (
@@ -725,8 +726,36 @@ class BaseWorkflowManager(ABC):
                 stored=self._stored_instances,
                 open_calls=getattr(self, "_open_calls", None),
                 tool_names=self._agent_tool_names,
+                background_context=self._background_context,
             )
         return delegations
+
+    def _background_context(self) -> None:
+        """Set in the context a background run's owner task runs in what the manager gives it.
+
+        The turn's settings and services (read from the manager as the run
+        starts), and no input callback: the callback is per manager and per
+        context, and the run's context is a copy of the root's tool call's,
+        where a turn's callback may be set. With none, a question raises
+        ``UserInputUnavailable`` and a permission prompt is denied, as after
+        a turn. Must not raise.
+        """
+        from agentic_cli.config import set_context_settings
+
+        set_context_settings(self._settings)
+        set_service_registry(self._services)
+        self._user_input_callback.set(None)
+
+    def _background_instances(self, conversation: SessionRef) -> frozenset[str]:
+        """The instances working in ``conversation``'s background trees: their calls are kept.
+
+        A turn's end spares them (``OpenCalls.clear`` and ``failed``'s
+        ``spare``): their runs go on after it.
+        """
+        delegations = self.__dict__.get("_delegations_made")
+        if delegations is None:
+            return frozenset()
+        return frozenset(run_instance(run) for run in delegations.background_tree(conversation))
 
     async def _stored_instances(self, conversation: SessionRef) -> Mapping[str, int]:
         """How many instances of each agent type ``conversation``'s store keeps (a backend hook).
@@ -3119,8 +3148,9 @@ class BaseWorkflowManager(ABC):
         The conversation's sub-agent records are loaded first, once
         (``load_agents``). As the block ends, however it ends, the sub-agent
         runs it left open are recorded interrupted (``agent_runs``), with
-        what they used, and the turn waits until the records are written to
-        the store; each turn is counted in its conversation's usage ledger
+        what they used (the background trees work on: their own task ends
+        them), and the turn waits until the records are written to the
+        store; each turn is counted in its conversation's usage ledger
         (``usage_of``).
 
         Yields:
@@ -3143,7 +3173,12 @@ class BaseWorkflowManager(ABC):
                 finally:
                     # A sub-agent run the turn leaves open (a cancel, a
                     # failure) ends with it: no event can say so any more.
-                    for stopped in self.agent_runs.interrupt_open(ref, usage=ledger.run_usage):
+                    # A background run goes on: its own task ends it.
+                    delegations = self.__dict__.get("_delegations_made")
+                    spare = delegations.background_tree(ref) if delegations is not None else ()
+                    for stopped in self.agent_runs.interrupt_open(
+                        ref, usage=ledger.run_usage, spare=spare
+                    ):
                         # An instance left closed (a one-shot type) never runs
                         # again to answer its calls: free them.
                         known = self.agent_runs.instance(ref, stopped.instance)
