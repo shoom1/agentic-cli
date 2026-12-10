@@ -13,6 +13,7 @@ call, or gives a question an empty answer: the run goes on.
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -23,8 +24,10 @@ from tests.cli.test_background_notices import app_on, quiet_app, said  # noqa: F
 from tests.loop_guard import no_blocking_calls
 from tests.workflow.test_subagents_contract import (  # noqa: F401 - fixtures
     HELD,
+    agent,
     asking_background_team,
     backend,
+    contract_hold,
     calls,
     delegate,
     make_crew,
@@ -96,8 +99,9 @@ class TestWhenItIsAsked:
         shown = shown_while(app)
 
         async with app._background_input.running():
-            await app.process_input("Let it go.")  # it asks while this turn runs
-            await until(lambda: not crew.background())
+            with no_blocking_calls():
+                await app.process_input("Let it go.")  # it asks while this turn runs
+                await until(lambda: not crew.background())
 
         assert shown == [False]  # once the turn had ended
         assert said(app.session, "add_response")[-1] == "It asks."
@@ -285,8 +289,164 @@ class TestExit:
         await asyncio.sleep(0.05)
 
         assert (asking.done(), shown) == (False, [])
+        assert app.session.show_dialog.await_count == 0  # a question's dialog too
         asking.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asking
         HELD["go"].set()
         await asyncio.wait_for(crew.manager.cleanup(), 10)
+
+
+class TestAStopWhileItsDialogShows:
+    async def test_a_run_stopped_while_its_dialog_shows_ends_at_once(self, make_crew):
+        """Not a withdrawal: the run's own cancel ends the dialog and the run
+        (else a permission prompt would keep the engine's lock, and with it
+        every other prompt, until the release gave up on it)."""
+        crew, app = await started_and_held(make_crew)
+        on_screen = asyncio.Event()
+
+        async def dropdown_dialog(**kwargs):
+            on_screen.set()
+            await asyncio.Event().wait()
+
+        app.session.dropdown_dialog.side_effect = dropdown_dialog
+        async with app._background_input.running():
+            HELD["go"].set()
+            await asyncio.wait_for(on_screen.wait(), 10)
+            start = time.monotonic()
+            stopped = await crew.manager.interrupt_background(
+                session_id=crew.conversation.session_id,
+                user_id=crew.conversation.user_id,
+                wait=3,
+            )
+            took = time.monotonic() - start
+
+        assert [r.run for r in stopped] == ["researcher-1#1"]
+        assert crew.records()[0].status == RUN_INTERRUPTED
+        assert took < 2, took
+
+
+class TestAnotherInstancesRequestAndANestedOne:
+    async def test_a_request_of_another_instance_waits_for_back(self, make_crew, project):
+        team = [
+            agent("coordinator", sub_agents=("researcher", "writer")),
+            agent("researcher", tools=(contract_hold,), background=True),
+            agent("writer", tools=("write_file", contract_hold), background=True),
+        ]
+        crew = make_crew(
+            team,
+            coordinator=[calls(delegate("researcher", "Hold.", "c1"),
+                               delegate("writer", "Write X.", "c2")), says("Started two.")],
+            researcher=[calls(use("contract_hold", "r1")), says("Held.")],
+            writer=[calls(use("contract_hold", "w1")),
+                    calls(use("write_file", "w2", path="x.txt", content="42")), says("Wrote.")],
+        )
+        app = await app_on(crew)
+        shown = shown_while(app)
+        await app.process_input("Go.")
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        async with app._background_input.running():
+            await app.process_input("/agent researcher-1")  # a view of another instance
+            HELD["go"].set()
+            await until(lambda: any(r.status == RUN_INPUT_REQUIRED for r in crew.records()))
+            app._background_input.wake()
+            assert shown == []  # the writer's request waits: not in this view
+            assert not (project / "x.txt").exists()
+
+            await app.process_input("/back")
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+        assert (project / "x.txt").read_text() == "42"
+
+    async def test_a_blocking_child_of_a_background_run_asks_in_its_parents_view(
+        self, make_crew, project
+    ):
+        team = [
+            agent("coordinator", sub_agents=("researcher",)),
+            agent("researcher", sub_agents=("helper",), tools=(contract_hold,), background=True),
+            agent("helper", tools=("write_file",)),
+        ]
+        crew = make_crew(
+            team,
+            coordinator=[calls(delegate("researcher", "Hold.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(delegate("helper", "Write X.", "r2")), says("Done.")],
+            helper=[calls(use("write_file", "h1", path="x.txt", content="42")), says("Wrote.")],
+        )
+        app = await app_on(crew)
+        shown = shown_while(app)
+        app.session.default_buffer.text = "half a line"  # in a view: asked whatever is typed
+        await app.process_input("Go.")
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        async with app._background_input.running():
+            await app.process_input("/agent researcher-1")
+            HELD["go"].set()
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+        assert app.session.dropdown_dialog.call_args.kwargs["title"] == "helper-1 · Permission"
+        assert (project / "x.txt").read_text() == "42"
+
+
+class TestANoticeWaitsForTheDialog:
+    async def test_a_run_that_ends_while_a_background_dialog_shows_is_told_after_it(
+        self, make_crew, project
+    ):
+        crew = make_crew(
+            asking_background_team(),
+            coordinator=[calls(delegate("researcher", "Write X.", "c1"),
+                               delegate("researcher", "Hold.", "c2")),
+                         says("Started two."), says("Noted."), says("Noted again.")],
+            researcher=[calls(use("write_file", "r1", path="x.txt", content="42")),
+                        calls(use("contract_hold", "r2")), says("Held."), says("Wrote.")],
+        )
+        app = await app_on(crew)
+        on_screen, answer = asyncio.Event(), asyncio.get_running_loop().create_future()
+
+        async def dropdown_dialog(**kwargs):
+            on_screen.set()
+            return await answer
+
+        app.session.dropdown_dialog.side_effect = dropdown_dialog
+
+        def told() -> bool:
+            return any("telling the main agent" in line for line in said(app.session, "add_message"))
+
+        async with app._background_notices.running(), app._background_input.running():
+            await app.process_input("Go.")
+            await asyncio.wait_for(on_screen.wait(), 10)
+            HELD["go"].set()
+            await until(lambda: crew.records()[1].status == RUN_COMPLETED)  # ends meanwhile
+            await asyncio.sleep(0.05)
+            assert not app._background_notices.idle()
+            assert not told()  # no notice turn under the dialog
+
+            answer.set_result(ALLOW_ONCE_CHOICE)
+            await until(lambda: not crew.background())
+            await until(told)
+            await asyncio.wait_for(app._background_notices.settled(), 10)
+
+        assert said(app.session, "add_response")[-1] in ("Noted.", "Noted again.")
+
+
+class TestAskingEndsWithThePrompt:
+    async def test_a_request_that_becomes_ready_after_asking_closed_is_not_shown(
+        self, make_crew
+    ):
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+        app.session.default_buffer.text = "half a line"
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+            app._background_input.stop_asking()  # the prompt has ended; the exit still unwinds
+            app.session.default_buffer.text = ""
+            app._background_input.wake()
+            await asyncio.sleep(0.05)
+
+            assert shown == []
+            assert crew.records()[0].status == RUN_INPUT_REQUIRED

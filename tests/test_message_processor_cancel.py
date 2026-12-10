@@ -453,3 +453,46 @@ async def test_a_turn_cancelled_while_it_waits_for_the_workflow_says_so_once(
 def test_nothing_polls_for_a_cancel_any_more():
     assert not hasattr(MessageProcessor, "_watch_for_cancel")
     assert not hasattr(_EventProcessingState(), "in_hitl")
+
+
+async def test_a_question_asked_from_outside_whose_dialog_outlives_the_turn_brings_no_box_back(ui):
+    """A background run's request asked through the turn's handler
+    (``MessageProcessor.ask``): when the turn ends while its dialog is open,
+    the answer does not open an events box nothing would finish."""
+    request = UserInputRequest(
+        request_id="late", tool_name="approve", prompt="Go ahead?", input_type=InputType.CONFIRM
+    )
+    on_screen = asyncio.Event()
+    answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+    async def question(*args, **kwargs) -> bool:
+        on_screen.set()
+        return await answer
+
+    ui.yes_no_dialog.side_effect = question
+    end = asyncio.Event()
+
+    class Gated(Workflow):
+        def process(self, message: str, user_id: str, session_id=None):
+            async def stream():
+                self.streaming.set()
+                await end.wait()
+                return
+                yield  # pragma: no cover - an empty stream
+
+            return stream()
+
+    workflow = Gated(hang=False)
+    processor = MessageProcessor()
+    turn = asyncio.create_task(processor.process("hi", ReplayController(workflow), ui, SETTINGS))
+    await asyncio.wait_for(workflow.streaming.wait(), timeout=2)
+    asking = asyncio.create_task(processor.ask(request, ui, SETTINGS))
+    await asyncio.wait_for(on_screen.wait(), timeout=2)
+    boxes = ui.start_thinking.call_count
+
+    end.set()
+    await asyncio.wait_for(turn, timeout=2)
+    answer.set_result(True)
+
+    assert await asyncio.wait_for(asking, timeout=2) == "yes"
+    assert ui.start_thinking.call_count == boxes  # no box after the turn's end

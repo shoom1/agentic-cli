@@ -706,8 +706,9 @@ class Delegations:
         background_context: Called in the context a background run's owner
             task runs in, as the run starts: sets there what the manager gives
             it (``BaseWorkflowManager._background_context``: its settings and
-            services, and the app's background approver as its input callback). Must not raise. None: nothing
-            more than the run's own span, reporter and conversation.
+            services, and the app's background approver as its input callback).
+            Must not raise. None: nothing more than the run's own span,
+            reporter and conversation.
         background_ended: Told each background run's envelope as the run
             ends, before ``on_background_end``'s callback: the manager keeps
             the outside-content mark it brought

@@ -719,17 +719,21 @@ class BaseWorkflowManager(ABC):
 
         Awaits the background approver's ``ready`` in a background run's
         context; returns at once in a turn's, outside any run, with no
-        approver, or for a request this context already waited for. The
+        approver, or for a request this context already waited for. A
+        background request it handled is marked waited for, with an approver
+        or without: one that queues for the engine's lock and meets an
+        approver set meanwhile is asked, never waited for inside it. The
         permission engine calls it inside ``waiting_on_user()`` and before
         its one-prompt-at-a-time lock, ``request_user_input`` calls it too
         (a question asked directly waits there): waiting inside that lock
         would hold every other prompt, a running turn's own included, and
         that turn could never end.
         """
-        ready = self._background_ready
-        if ready is None or not in_background_run() or _WAITED.get() is request:
+        if not in_background_run() or _WAITED.get() is request:
             return
-        await ready(request)
+        ready = self._background_ready
+        if ready is not None:
+            await ready(request)
         _WAITED.set(request)
 
     async def _ask_in_background(self, request: UserInputRequest) -> str:

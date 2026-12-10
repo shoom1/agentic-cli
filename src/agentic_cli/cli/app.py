@@ -73,7 +73,7 @@ from agentic_cli.cli.settings_ui import (
 )
 from agentic_cli.cli.stored_conversations import StoredConversations
 from agentic_cli.cli.usage_tracker import UsageTracker
-from agentic_cli.cli.workflow_controller import WorkflowController
+from agentic_cli.cli.workflow_controller import WorkflowController, WorkflowState
 from agentic_cli.config import BaseSettings
 from agentic_cli.logging import Loggers, configure_logging, log_lines_to
 from agentic_cli.workflow.adk.log_filters import install_log_filters
@@ -754,7 +754,10 @@ class BaseCLIApp:
         a conversation this process left, held while its background runs
         worked, is let go once the last has ended; then its notice is due."""
         controller = self._workflow_controller
-        self._conversation.let_go_left(controller.workflow if controller.is_ready else None)
+        # Not at exit: the release that ends the runs writes their records
+        # first, and the exit lets go of every hold after it (``_let_go``).
+        if controller.state is not WorkflowState.CLOSED:
+            self._conversation.let_go_left(controller.workflow if controller.is_ready else None)
         self._background_notices.ended(conversation, ref)
 
     @property
@@ -1345,25 +1348,35 @@ class BaseCLIApp:
             self.session.add_message("system", line)
             if moving and target == OrchestratorType.LANGGRAPH.value:
                 self.session.add_warning(_LANGGRAPH_DEPRECATION)
-            if stopped:
-                self.session.add_warning(
-                    STOPPED_LEFT_ONE if stopped == 1 else STOPPED_LEFT.format(count=stopped)
-                )
+            self._said_stopped(stopped)
 
         try:
             switched = await self._conversation.switch(
                 new, parts, place=place, propose=not moving, generated=True
             )
-            if switched.made and stopping is not None:
-                stopped = len(await stopping(session_id=old))
             if switched.made and (dropping is not None or later):
                 # Kept until the store has it no more: a delete that raises,
                 # even after a Ctrl+C stopped the wait, leaves it to the next
-                # point (ConversationCore.drop_left).
+                # point (ConversationCore.drop_left). Before the stop below,
+                # which waits: a Ctrl+C there still leaves it to be dropped.
                 if old not in self._conversation.to_drop:
                     self._conversation.to_drop.append(old)
-                if dropping is not None and await self._drop(dropping, old):
-                    self._conversation.to_drop.remove(old)
+            if switched.made and stopping is not None:
+                # The stop goes on to its end when the wait is cancelled (the
+                # runs were told to end), and says what it stopped then.
+                stop = asyncio.ensure_future(stopping(session_id=old))
+                try:
+                    stopped = len(await asyncio.shield(stop))
+                except asyncio.CancelledError:
+
+                    def said(done: "asyncio.Future[list[RunRef]]") -> None:
+                        if not done.cancelled() and done.exception() is None:
+                            self._said_stopped(len(done.result()))
+
+                    stop.add_done_callback(said)
+                    raise
+            if switched.made and dropping is not None and await self._drop(dropping, old):
+                self._conversation.to_drop.remove(old)
         except asyncio.CancelledError:
             if self._session_id == new:
                 # On another backend the switch is made before the load, which
@@ -1379,6 +1392,14 @@ class BaseCLIApp:
         if interrupted is not None:
             raise interrupted
         return new
+
+    def _said_stopped(self, count: int) -> None:
+        """Say that ``/new`` stopped ``count`` background sub-agents of the
+        conversation it left (the memory store keeps one conversation)."""
+        if count:
+            self.session.add_warning(
+                STOPPED_LEFT_ONE if count == 1 else STOPPED_LEFT.format(count=count)
+            )
 
     async def resume_session(self, session_id: str) -> bool:
         """Switch to the stored conversation ``session_id`` (``/resume``), and show where it left off.
@@ -1829,7 +1850,8 @@ class BaseCLIApp:
         On the running workflow's backend (the default) its
         ``delete_session`` deletes it; on another, that backend's reader
         does. Nothing is held here: hold it first (``conversation_held``),
-        so no other process has it open (``/sessions --delete`` does).
+        so no other process has it open (``/sessions --delete`` does). The
+        running workflow's background runs of it are interrupted first.
 
         Args:
             session_id: The conversation.
@@ -1843,7 +1865,14 @@ class BaseCLIApp:
                 is not installed, or no reader reads them).
             Exception: What the backend's delete raises.
         """
-        backend = backend or self._workflow_controller.backend
+        controller = self._workflow_controller
+        backend = backend or controller.backend
+        # A background run of it still writes its records and transcripts:
+        # they are interrupted first, so nothing is written into what is deleted.
+        stop = getattr(controller.workflow if controller.is_ready else None,
+                       "interrupt_background", None)
+        if stop is not None and backend == controller.backend:
+            await stop(session_id=session_id)
         async with self._stored(only=backend) as stored:
             return await stored.delete(session_id, backend)
 
@@ -2480,6 +2509,9 @@ class BaseCLIApp:
                     with _log_lines_above_prompt(self.session):
                         await self.session.run_async()
                 finally:
+                    # No dialog opens from here: the prompt is gone, and
+                    # what follows waits for runs and the release.
+                    self._background_input.stop_asking()
                     opening.cancel()
                     await asyncio.gather(opening, return_exceptions=True)
                     # A view's run still working is interrupted, as a process

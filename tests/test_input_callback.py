@@ -209,7 +209,11 @@ class TestTheBackgroundApprover:
         span = open_turn_scope(background=True)
         try:
             await asyncio.wait_for(manager.until_user_can_answer(_request()), 1)
-            manager.set_background_input(AsyncMock(), ready=AsyncMock())
+
+            async def never(request: UserInputRequest) -> None:
+                await asyncio.Event().wait()  # a stale ready would hold the request
+
+            manager.set_background_input(AsyncMock(), ready=never)
             manager.clear_background_input()
             await asyncio.wait_for(manager.until_user_can_answer(_request()), 1)
         finally:
@@ -230,3 +234,24 @@ class TestTheBackgroundApprover:
         finally:
             close_turn_scope(span)
         assert manager.can_request_user_input() is True  # a turn's own: as before
+
+    async def test_an_approver_set_late_is_never_waited_for_where_the_request_is_asked(self):
+        """A request the app could not wait for (no approver then) is marked
+        waited: an approver set while it queued behind another prompt is
+        asked without awaiting its ``ready`` inside the engine's lock."""
+        manager = _manager()
+        manager.set_input_callback(AsyncMock(return_value="answer"))
+        request = _request()
+        span = open_turn_scope(background=True)
+        try:
+            await manager.until_user_can_answer(request)  # no approver yet
+
+            async def never(_: UserInputRequest) -> None:
+                await asyncio.Event().wait()
+
+            manager.set_background_input(AsyncMock(), ready=never)
+            answer = await asyncio.wait_for(manager.request_user_input(request), 1)
+        finally:
+            close_turn_scope(span)
+
+        assert answer == "answer"

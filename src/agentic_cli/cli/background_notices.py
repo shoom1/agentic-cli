@@ -103,11 +103,13 @@ class BackgroundNotices:
 
     def idle(self) -> bool:
         """Whether the open conversation is idle: the workflow ready, no turn
-        (the turn lock free), no sub-agent's view and an empty input line."""
+        (the turn lock free), no sub-agent's view, no dialog of a background
+        sub-agent's request on screen and an empty input line."""
         app = self._app
         return (
             app._workflow_controller.is_ready
             and not app._turn_lock.locked()
+            and not app._background_input.showing
             and app.agent_view is None
             and not input_line(app.session)
         )

@@ -123,6 +123,40 @@ class TestItsViewFollowsItsRun:
         HELD["go"].set()
         await until(lambda: not crew.background())
 
+    async def test_opening_the_same_view_again_follows_again(self, make_crew):
+        crew, app = await started_and_held(make_crew, researcher=HOLDS)
+        await app.process_input("/agent researcher-1")
+        assert app.agent_view.stop_following() is True
+        await followed(app)
+
+        await app.process_input("/agent researcher-1")
+
+        assert app.agent_view.following
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+    async def test_leaving_waits_for_a_showing_that_was_stopped(self, make_crew):
+        crew, app = await started_and_held(make_crew, researcher=HOLDS)
+        await app.process_input("/agent researcher-1")
+        view = app.agent_view
+
+        assert view.stop_following() is True
+        await asyncio.wait_for(view.settled(), 5)
+
+        assert view._following.done()  # not left to unwind after the exit's release
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+    async def test_a_line_typed_next_waits_for_the_showing(self, make_crew):
+        crew, app = await started_and_held(make_crew, researcher=HOLDS)
+        await app.process_input("/agent researcher-1")
+        view = app.agent_view
+
+        assert view._last is view._following  # what a next run waits for (`take`)
+        view.stop_following()
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
     async def test_agent_stop_stops_the_run(self, make_crew):
         crew, app = await started_and_held(make_crew, researcher=HOLDS)
         await app.process_input("/agent researcher-1")

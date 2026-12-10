@@ -101,12 +101,13 @@ class ConversationLock:
         self.release()
         self._key, self._fd = taken.key, taken.fd
 
-    def abandon(self, taken: "Taken") -> None:
+    def abandon(self, taken: "Taken", *, keep: bool = True) -> None:
         """Let ``taken`` go: the switch did not happen (one taken back from
-        ``keep`` is kept again)."""
+        ``keep`` is kept again, unless ``keep`` is False: nothing keeps it
+        any more, its background runs having ended meanwhile)."""
         if taken.fd is None:
             return
-        if taken.kept:
+        if taken.kept and keep:
             self._kept[taken.key] = taken.fd
         else:
             os.close(taken.fd)

@@ -154,3 +154,104 @@ class TestNewOnTheMemoryStore:
         await app.start_new_session(crew.backend)
 
         assert said(app.session, "add_warning") == [STOPPED_TWO]
+
+
+def two_runs_crew(make_crew, **crew_args):
+    """A crew whose coordinator starts two background runs, both held."""
+    return make_crew(
+        asking_background_team(),
+        coordinator=[calls(delegate("researcher", "Find X.", "c1"),
+                           delegate("researcher", "Find Y.", "c2")), says("Started two.")],
+        researcher=[calls(use("contract_hold", "r1")), calls(use("contract_hold", "r2")),
+                    says("X."), says("Y.")],
+        **crew_args,
+    )
+
+
+class TestUntilTheLastRunEnds:
+    async def test_two_runs_hold_the_left_conversation_until_the_last_ends(self, make_crew):
+        crew = two_runs_crew(make_crew, store="sqlite")
+        app = await app_on(crew)
+        app._hold(SESSION)
+        await app.process_input("Find X and Y.")
+        await until(lambda: len(crew.background()) == 2)
+        await app.start_new_session(crew.backend)
+        assert held_elsewhere(app, SESSION) == os.getpid()
+
+        first = next(iter(crew.manager._delegations_made._background.values()))
+        first.inner.cancel()  # one of them ends
+        await until(lambda: len(crew.background()) == 1)
+        assert held_elsewhere(app, SESSION) == os.getpid()  # the other still works
+
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        assert held_elsewhere(app, SESSION) is None
+
+    async def test_at_exit_they_stay_held_until_the_release_after_the_records(self, make_crew):
+        crew = two_runs_crew(make_crew, store="sqlite")
+        app = await app_on(crew)
+        app._hold(SESSION)
+        await app.process_input("Find X and Y.")
+        await until(lambda: len(crew.background()) == 2)
+        await app.start_new_session(crew.backend)
+
+        await app._workflow_controller.close()  # the exit: its release interrupts them
+
+        assert [r.status for r in crew.records()] == [RUN_INTERRUPTED, RUN_INTERRUPTED]
+        assert held_elsewhere(app, SESSION) == os.getpid()  # not let go as the first ended
+        app._let_go()  # what the exit does once everything is written
+        assert held_elsewhere(app, SESSION) is None
+
+
+class TestACtrlCDuringTheStop:
+    async def test_the_left_conversation_is_still_dropped_and_the_stop_said_once(
+        self, make_crew, monkeypatch
+    ):
+        crew, app = await started_and_held(make_crew)
+        entered, gate = asyncio.Event(), asyncio.Event()
+        real = crew.manager.interrupt_background
+
+        async def stopping(**kwargs):
+            entered.set()
+            await gate.wait()
+            return await real(**kwargs)
+
+        monkeypatch.setattr(crew.manager, "interrupt_background", stopping)
+        task = asyncio.create_task(app.start_new_session(crew.backend))
+        await asyncio.wait_for(entered.wait(), 10)
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        assert SESSION in app._conversation.to_drop  # dropped at the next point
+        gate.set()
+        await until(lambda: not crew.background())
+        await until(lambda: said(app.session, "add_warning") == [STOPPED_ONE])
+        assert crew.records()[0].status == RUN_INTERRUPTED
+
+
+class TestDeletingAKeptConversation:
+    async def test_its_background_runs_are_interrupted_first_and_nothing_holds_it_after(
+        self, make_crew
+    ):
+        crew, app = await started_and_held(
+            make_crew, store="sqlite", researcher=[calls(use("contract_hold", "r1")), says("X.")],
+        )
+        app._hold(SESSION)
+        await app.start_new_session(crew.backend)
+        assert held_elsewhere(app, SESSION) == os.getpid()  # kept, its run working
+        at_delete: list[str] = []
+        delete = crew.manager.delete_session
+
+        async def delete_session(session_id, *args, **kwargs):
+            at_delete.extend(r.status for r in crew.records())
+            return await delete(session_id, *args, **kwargs)
+
+        crew.manager.delete_session = delete_session
+
+        await app.process_input(f"/sessions --delete={SESSION}")
+
+        assert at_delete == [RUN_INTERRUPTED]  # stopped before it was deleted
+        assert not crew.background()
+        assert said(app.session, "add_success") == [f"Session '{SESSION}' deleted."]
+        assert held_elsewhere(app, SESSION) is None  # not kept again after the delete

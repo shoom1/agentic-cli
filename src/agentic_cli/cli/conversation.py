@@ -316,7 +316,8 @@ class ConversationCore:
         #: worked (``/new``, ``/resume``), each at its place: held still, so no
         #: other process opens one while its runs write to it, until the last
         #: ends (``let_go_left``) or the app opens it again.
-        self._kept: set[tuple[str, Place]] = set()
+        #: Each with the key its lock holds it under (``ConversationLock.keep``).
+        self._kept: dict[tuple[str, Place], tuple] = {}
 
     @property
     def fresh(self) -> bool:
@@ -376,7 +377,11 @@ class ConversationCore:
     def abandon(self, hold: Hold) -> None:
         """Let ``hold`` go: the switch to it did not happen."""
         if hold.taken is not None and self._lock is not None:
-            self._lock.abandon(hold.taken)
+            # One taken back from the kept ones is kept again only while it
+            # still is: its last background run may have ended meanwhile
+            # (``let_go_left``), and then nothing would ever let it go.
+            keep = (hold.session_id, hold.place) in self._kept
+            self._lock.abandon(hold.taken, keep=keep)
 
     def hold(self, session_id: str, place: Place | None = None) -> int | None:
         """Hold ``session_id``'s conversation, letting go of the one held before.
@@ -407,9 +412,9 @@ class ConversationCore:
         for session_id, place in sorted(self._kept, key=lambda kept: kept[0]):
             if background_working(workflow, session_id, place.user):
                 continue
-            self._kept.discard((session_id, place))
+            key = self._kept.pop((session_id, place))
             if self._lock is not None:
-                self._lock.let_go(place.key(session_id))
+                self._lock.let_go(key)
             logger.info("conversation_let_go", session_id=session_id)
             gone.append(session_id)
         return gone
@@ -422,8 +427,9 @@ class ConversationCore:
             return
         if not background_working(workflow, left, place.user):
             return
-        if self._lock.keep() is not None:
-            self._kept.add((left, place))
+        key = self._lock.keep()
+        if key is not None:
+            self._kept[(left, place)] = key
             logger.info("conversation_kept_held", session_id=left)
 
     async def drop_left(self, parts: TurnParts) -> bool:
@@ -1231,7 +1237,7 @@ class ConversationCore:
         if not same:
             self._keep_left(parts.workflow)
         self.commit(hold)
-        self._kept.discard((hold.session_id, hold.place))  # held as the open one now
+        self._kept.pop((hold.session_id, hold.place), None)  # held as the open one now
         self.place = hold.place
         self.session_id = hold.session_id
         self.turned = False

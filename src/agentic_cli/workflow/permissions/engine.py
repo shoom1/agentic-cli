@@ -638,8 +638,19 @@ class PermissionEngine:
         can_ask = self._can_ask()
         waits = waiting_on_user() if can_ask else contextlib.nullcontext()
         async with waits:
-            if can_ask:
+            # The wait comes whether or not a prompt could be shown now (an
+            # approver set while it queues must not be waited for inside the
+            # lock), and one that fails is a prompt that failed.
+            try:
                 await self._until_user_can_answer(request)
+            except UserInputUnavailable:
+                logger.warning("permission_no_approver", tool=tool_name)
+                return CheckResult(False, "no rule + no interactive approver to ask")
+            except Exception as exc:
+                logger.warning(
+                    "permission_prompt_failed", tool=tool_name, error=repr(exc),
+                )
+                return CheckResult(False, f"no rule + approval prompt failed: {exc}")
             async with self._ask_lock:
                 # Fail closed: a prompt nobody can answer is a denial the model
                 # can read, not an exception that aborts the turn. Cancellation

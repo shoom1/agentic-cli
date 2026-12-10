@@ -69,11 +69,19 @@ class BackgroundInput:
         # Asked only while the prompt runs (``running``).
         self._running = False
         self._waiting: list[_Waiting] = []
+        # Dialogs of background requests on screen now.
+        self._shown = 0
 
     @property
     def waiting(self) -> int:
         """How many requests wait until the user can be asked."""
         return len(self._waiting)
+
+    @property
+    def showing(self) -> bool:
+        """Whether a background request's dialog is on screen: the main
+        agent is not told anything meanwhile (``BackgroundNotices.idle``)."""
+        return self._shown > 0
 
     async def ready(self, request: "UserInputRequest") -> None:
         """Return once the user can be asked ``request`` (the manager's
@@ -105,6 +113,7 @@ class BackgroundInput:
         app = self._app
         if self._running:
             processor = self._processor_for(request, get_active_turn())
+            self._shown += 1
             try:
                 return await processor.ask(request, app.session, app.settings)
             except asyncio.CancelledError:
@@ -112,6 +121,10 @@ class BackgroundInput:
                 if task is None or task.cancelling():
                     raise  # the run is stopped: the dialog goes with it
                 logger.info("background_request_withdrawn", request_id=request.request_id)
+            finally:
+                self._shown -= 1
+                # What ended while the dialog showed is told now.
+                app._background_notices.due()
         # Nobody can answer now: the run waits for the release that interrupts it.
         await asyncio.get_running_loop().create_future()
         raise AssertionError("unreachable: only a cancel ends the wait")  # pragma: no cover
@@ -123,6 +136,11 @@ class BackgroundInput:
                 waiting.request, waiting.conversation
             ):
                 waiting.moment.set_result(None)
+
+    def stop_asking(self) -> None:
+        """Ask no more: the prompt has ended. ``running`` ends later, after
+        what the exit still waits for, and no dialog may open meanwhile."""
+        self._running = False
 
     @asynccontextmanager
     async def running(self) -> AsyncIterator["BackgroundInput"]:

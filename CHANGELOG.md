@@ -588,14 +588,18 @@ the start of the entry's title.
   approver a background run's question gets `UserInputUnavailable` and its
   prompt is denied at once, the run keeping its slot ("No one is there to
   answer a background sub-agent's request: the app set no background
-  approver.", `NO_BACKGROUND_APPROVER`). The CLI is the approver of every
+  approver.", `NO_BACKGROUND_APPROVER`); an approver whose `ready` raises
+  denies that call like any prompt that failed, and one set while a request
+  queued behind another prompt is asked, never waited for inside the lock. The CLI is the approver of every
   manager it publishes (`WorkflowController.set_background_input`,
   `agentic_cli.cli.background_input`): the dialog shows at once when the
   run's conversation is open, no turn runs and the input line is empty,
   else when the turn ends (the conversation's turn lock is let go:
   `ConversationCore.turn_lock` is a `TurnLock`, with `on_release(callback)`),
   once a line you typed is sent or a command ran, or at the next tick of the
-  status bar's job monitor (`JobMonitor(each_tick=)`); in the view of the
+  status bar's job monitor (`JobMonitor(each_tick=)`); while one such dialog
+  shows, the main agent is told nothing (a run that ends meanwhile is told
+  when it closes); in the view of the
   run's instance at once, as in a turn; another conversation's request waits
   until it is opened; and only while the prompt runs. It is titled for the
   instance (`researcher-2 · Permission`, `researcher-2 asks`), one at a time
@@ -606,10 +610,14 @@ the start of the entry's title.
   prompt, the exit's release ends it `interrupted`, and the next start names
   it.
 - **`/new` and `/resume` while background sub-agents work.** On a durable
-  store they leave the conversation's background runs working, and the CLI
-  keeps holding the conversation it left (`ConversationLock.keep`, `kept`,
-  `let_go`, `close`) until its last background run ends, so no other process
-  opens it while they write to it; `/resume` back to it takes that hold
+  store, on the same backend, they leave the conversation's background runs
+  working (`/new <other backend>` or a conversation another backend keeps
+  opens on a new manager, whose release interrupts them), and the CLI keeps
+  holding the conversation it left (`ConversationLock.keep`, `kept`,
+  `let_go`, `close`) until its last background run ends (at exit, until the
+  release has written their records), so no other process opens it while
+  they write to it; `/sessions --delete` of such a conversation interrupts
+  its background runs first; `/resume` back to it takes that hold
   again, and its runs' notices are told there. On the memory store, which
   keeps one conversation, `/new` stops the left conversation's background
   runs (`interrupted`) before it drops it, and says so once: "Stopped 1
