@@ -8495,3 +8495,126 @@ class TestAGeneralPurposeAgentAcrossAModelSwitch:
         ]
         assert "5." in crew.bodies(GENERAL_PURPOSE)[2]
         assert envelope_read(crew.results_read("coordinator")["c3"])["result"] == "9."
+
+
+# -- background runs ----------------------------------------------------------------
+
+#: The texts the root's offer gains when a run it starts may work in the background.
+BACKGROUND_ARGUMENT = {
+    "type": "boolean",
+    "description": (
+        "Optional: true to run this task in the background (task returns at once and the "
+        "result comes later, as a notice), false to wait for it; leave it out for the "
+        "agent's own default."
+    ),
+}
+BACKGROUND_NOTE = "runs in the background: its result comes later, as a notice"
+BACKGROUND_LIMITS = (
+    "At most 4 sub-agents work at once; more calls in one response wait for a free slot. "
+    "At most 20 runs per turn. At most 4 sub-agents work in the background at once; more "
+    "start when one finishes."
+)
+PER_CALL = SubAgentPolicy(background_per_call=True)
+
+
+def limits_of(declared: dict[str, Any] | None) -> str:
+    """The limits paragraph of a ``task`` declaration's description."""
+    assert declared is not None
+    return declared["description"].split("\n\n")[2]
+
+
+class TestTheDefaultPolicyKeepsBlockingRuns:
+    """With the default policy nothing of background runs shows: ``task`` and
+    the root's tools are what they were, and a delegation is blocking."""
+
+    async def test_task_the_tools_and_the_mode(self, make_crew):
+        crew = make_crew(
+            team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Done.")],
+            researcher=[says("X is 42.")],
+        )
+
+        await crew.turn()
+
+        assert crew.declared("coordinator") == TEAM_TASK
+        assert crew.tool_names("coordinator") == ["contract_whoami", "task"]
+        assert [(r.ref.run, r.mode, r.status) for r in crew.records()] == [
+            ("researcher-1#1", "blocking", RUN_COMPLETED),
+        ]
+        assert envelope_read(crew.results_read("coordinator")["c1"])["result"] == "X is 42."
+
+
+class TestTheBackgroundOffer:
+    """Spec 5.1: ``background`` is the root's ``task``'s alone, and only with
+    the policy's per-call choice; a type that runs in the background for the
+    root says so in its line; the limit sentence comes when a background run
+    is possible for the caller."""
+
+    async def test_the_per_call_choice_is_the_roots_task_alone(self, make_crew):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", sub_agents=("checker",)),
+             agent("checker")],
+            subagents=PER_CALL,
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Done.")],
+            researcher=[calls(delegate("checker", "Check X.", "r1")), says("X is 42.")],
+            checker=[says("Checked.")],
+        )
+
+        await crew.turn()
+
+        root = crew.declared("coordinator")
+        assert root["parameters"]["properties"]["background"] == BACKGROUND_ARGUMENT
+        assert limits_of(root) == BACKGROUND_LIMITS
+        below = crew.declared("researcher")
+        assert "background" not in below["parameters"]["properties"]
+        assert limits_of(below) == (
+            "At most 4 sub-agents work at once; more calls in one response wait for a free "
+            "slot. At most 20 runs per turn."
+        )
+        # Left out, the call takes the type's mode: blocking.
+        assert [(r.ref.run, r.mode) for r in crew.records()] == [
+            ("researcher-1#1", "blocking"), ("checker-1#1", "blocking"),
+        ]
+
+    async def test_a_background_type_is_noted_in_the_roots_offer(self, make_crew):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher", "writer")),
+             agent("researcher", background=True), agent("writer")],
+            coordinator=[says("Hi.")],
+        )
+
+        await crew.turn()
+
+        root = crew.declared("coordinator")
+        lines = root["parameters"]["properties"]["agent_type"]["description"]
+        assert lines == (
+            f"The agent to hand the task to:\n- researcher ({BACKGROUND_NOTE}): The researcher.\n"
+            "- writer: The writer."
+        )
+        assert root["description"].endswith(lines.split("\n", 1)[1])
+        assert limits_of(root) == BACKGROUND_LIMITS
+        assert "background" not in root["parameters"]["properties"]
+
+    async def test_a_sub_agents_delegation_to_a_background_type_runs_blocking(self, make_crew):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("writer",)),
+             agent("writer", sub_agents=("checker",)),
+             agent("checker", background=True)],
+            coordinator=[calls(delegate("writer", "Write X.", "c1")), says("Done.")],
+            writer=[calls(delegate("checker", "Check X.", "w1")), says("Wrote X.")],
+            checker=[says("Checked.")],
+        )
+
+        await crew.turn()
+
+        below = crew.declared("writer")
+        assert below["parameters"]["properties"]["agent_type"]["description"] == (
+            "The agent to hand the task to:\n- checker: The checker."
+        )
+        assert "in the background" not in below["description"]
+        assert "in the background" not in crew.declared("coordinator")["description"]
+        assert [(r.ref.run, r.mode, r.status) for r in crew.records()] == [
+            ("writer-1#1", "blocking", RUN_COMPLETED), ("checker-1#1", "blocking", RUN_COMPLETED),
+        ]
+        assert envelope_read(crew.results_read("writer")["w1"])["result"] == "Checked."

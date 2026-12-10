@@ -22,6 +22,7 @@ import pytest
 
 from agentic_cli.workflow.agents import brief as brief_module
 from agentic_cli.workflow.agents.brief import (
+    BACKGROUND_DESCRIPTION,
     BRIEF_FIELDS,
     DEPTH_SENTENCE,
     INHERITED_CONTEXT_NOTE,
@@ -240,6 +241,31 @@ class TestReadBrief:
         with pytest.raises(BriefError, match="no argument 'nope'"):
             read_brief({"agent_type": "researcher", "nope": 1}, TYPES)
 
+    @pytest.mark.parametrize("value", [True, False, None])
+    def test_background_where_it_is_offered(self, value):
+        config, brief = read_brief(
+            {"agent_type": "researcher", "title": "T", "objective": "O", "background": value},
+            TYPES, background=True,
+        )
+        assert (config, brief) == (RESEARCHER, Brief(title="T", objective="O"))
+
+    def test_background_where_it_is_not_offered_is_no_argument(self):
+        with pytest.raises(BriefError) as exc:
+            read_brief(
+                {"agent_type": "researcher", "title": "T", "objective": "O", "background": True},
+                TYPES,
+            )
+        assert str(exc.value) == "task has no argument 'background'."
+
+    @pytest.mark.parametrize("value", ["yes", 1, 0, "true"])
+    def test_a_background_that_is_not_true_or_false(self, value):
+        with pytest.raises(BriefError) as exc:
+            read_brief(
+                {"agent_type": "researcher", "title": "T", "objective": "O", "background": value},
+                TYPES, background=True,
+            )
+        assert str(exc.value) == "task's background must be true or false."
+
 
 class TestTaskParameters:
     def test_the_schema(self):
@@ -418,6 +444,94 @@ class TestTaskOffer:
 
         assert DEPTH_SENTENCE in offer.description
         assert [e["event"] for e in logged] == ["subagent_without_description"]
+
+
+#: The background note a type's line ends with, and the background limit.
+NOTE = "runs in the background: its result comes later, as a notice"
+BACKGROUND_LIMIT = (
+    "At most 4 sub-agents work in the background at once; more start when one finishes."
+)
+
+
+class TestTheBackgroundOffer:
+    """The root's offer when a run it starts may work in the background: each
+    type that runs in the background for it noted last in its line, the
+    background limit after the two limit sentences, and, with the policy's
+    per-call choice, a ``background`` argument."""
+
+    def test_the_argument(self):
+        schema = task_parameters(TYPES, per_call=True)
+        assert list(schema["properties"]) == [
+            "agent_type", "title", *BRIEF_FIELDS, "tools", "background",
+        ]
+        assert schema["properties"]["background"] == {
+            "type": "boolean", "description": BACKGROUND_DESCRIPTION,
+        }
+        assert schema["required"] == ["agent_type", "title", "objective"]
+
+    def test_its_text(self):
+        assert BACKGROUND_DESCRIPTION == (
+            "Optional: true to run this task in the background (task returns at once and "
+            "the result comes later, as a notice), false to wait for it; leave it out for "
+            "the agent's own default."
+        )
+
+    def test_it_comes_after_the_model_argument(self):
+        properties = task_parameters({"checker": CHOOSING}, per_call=True)["properties"]
+        assert list(properties)[-2:] == ["model", "background"]
+
+    def test_a_background_type_is_noted_last_in_its_line(self):
+        both = dataclasses.replace(CHOOSING, brief_required=("objective", "known"))
+        types = {"checker": both, "researcher": RESEARCHER}
+        line = (
+            "- checker (its brief also needs: known; model choices: fast, "
+            f"anthropic:claude-haiku-4-5; {NOTE}): Checks a claim."
+        )
+
+        text = task_description(types, SubAgentPolicy(), background={"checker"})
+        schema = task_parameters(types, background={"checker"})
+
+        assert text.endswith(f"{line}\n- researcher: Finds facts.")
+        assert schema["properties"]["agent_type"]["description"].endswith(
+            f"{line}\n- researcher: Finds facts."
+        )
+
+    def test_a_type_with_no_other_note(self):
+        text = task_description(TYPES, SubAgentPolicy(), background={"researcher"})
+        assert f"- researcher ({NOTE}): Finds facts." in text
+
+    def test_the_limit_follows_the_two_and_comes_before_the_depth_sentence(self):
+        policy = SubAgentPolicy(max_background=3)
+        assert brief_module.background_limit_sentence(policy) == (
+            "At most 3 sub-agents work in the background at once; more start when one "
+            "finishes."
+        )
+
+        text = task_description(TYPES, policy, background={"researcher"}, depth_sentence=True)
+
+        assert text.split("\n\n")[2] == (
+            "At most 4 sub-agents work at once; more calls in one response wait for a free "
+            "slot. At most 20 runs per turn. At most 3 sub-agents work in the background at "
+            "once; more start when one finishes. Sub-agents cannot start sub-agents."
+        )
+
+    def test_the_per_call_choice_states_the_limit_and_notes_no_type(self):
+        text = task_description(TYPES, SubAgentPolicy(), per_call=True)
+        assert text.split("\n\n")[2].endswith(BACKGROUND_LIMIT)
+        assert NOTE not in text
+
+    def test_without_either_the_offer_is_what_it_was(self):
+        assert task_offer(TYPES, SubAgentPolicy(), background=(), per_call=False) == task_offer(
+            TYPES, SubAgentPolicy()
+        )
+        assert "background" not in task_description(TYPES, SubAgentPolicy())
+
+    def test_the_offer_carries_both(self):
+        offer = task_offer(TYPES, SubAgentPolicy(), background={"writer"}, per_call=True)
+        assert offer.parameters == task_parameters(TYPES, background={"writer"}, per_call=True)
+        assert offer.description == task_description(
+            TYPES, SubAgentPolicy(), background={"writer"}, per_call=True, warn=False
+        )
 
 
 #: What a type's own tools are called, as its backend lists them.

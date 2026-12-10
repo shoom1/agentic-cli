@@ -68,6 +68,7 @@ from agentic_cli.workflow.agents.envelope import (
     TIME_LIMIT_ERROR,
     TOKEN_LIMIT_ERROR,
 )
+from agentic_cli.workflow.agents.runs import BACKGROUND, BLOCKING
 from agentic_cli.workflow.agents.outcome import CUT, REFUSAL_ERROR, REFUSED
 from agentic_cli.workflow.agents.spawn import general_purpose_config
 from agentic_cli.workflow.config import AgentConfig
@@ -3836,6 +3837,98 @@ class TestTheTaskOffer:
     def test_the_depth_sentence(self, policy, types, caller, depth, says):
         made = delegations(answering()[0], types=types, policy=policy)
         assert (DEPTH_SENTENCE in made.task_offer(caller, depth).description) is says
+
+
+#: A root whose researcher runs in the background, and whose writer waits.
+BACKGROUND_TYPES = {
+    "lead": AgentConfig(name="lead", prompt="p", sub_agents=["researcher", "writer"]),
+    "researcher": AgentConfig(name="researcher", prompt="p", description="Finds.",
+                              background=True),
+    "writer": AgentConfig(name="writer", prompt="p", description="Writes.",
+                          sub_agents=["checker"]),
+    "checker": AgentConfig(name="checker", prompt="p", description="Checks.", background=True),
+}
+
+
+class TestTheMode:
+    """``mode_for``: a delegation runs in the background only for the root, as
+    the root's per-call choice says (when the policy offers it), else the
+    type's ``background``, else the policy's ``background_by_default``."""
+
+    @pytest.mark.parametrize("policy, background, requested, mode", [
+        (SubAgentPolicy(), None, None, BLOCKING),
+        (SubAgentPolicy(), True, None, BACKGROUND),
+        (SubAgentPolicy(background_by_default=True), None, None, BACKGROUND),
+        (SubAgentPolicy(background_by_default=True), False, None, BLOCKING),
+        # The per-call choice wins, either way, when the policy offers it.
+        (SubAgentPolicy(background_per_call=True), None, True, BACKGROUND),
+        (SubAgentPolicy(background_per_call=True), True, False, BLOCKING),
+        (SubAgentPolicy(background_per_call=True), True, None, BACKGROUND),
+        # Not offered: a choice is not read.
+        (SubAgentPolicy(), None, True, BLOCKING),
+        (SubAgentPolicy(), True, False, BACKGROUND),
+    ])
+    def test_the_roots(self, policy, background, requested, mode):
+        made = delegations(answering()[0], policy=policy)
+        config = AgentConfig(name="researcher", prompt="p", background=background)
+        assert made.mode_for(config, root=True, requested=requested) == mode
+
+    @pytest.mark.parametrize("policy", [
+        SubAgentPolicy(background_by_default=True),
+        SubAgentPolicy(background_per_call=True),
+    ])
+    def test_a_sub_agents_is_blocking_whatever_is_set(self, policy):
+        made = delegations(answering()[0], policy=policy)
+        config = AgentConfig(name="researcher", prompt="p", background=True)
+        assert made.mode_for(config, root=False, requested=True) == BLOCKING
+
+    def test_the_modes(self):
+        assert (BLOCKING, BACKGROUND) == ("blocking", "background")
+
+    @pytest.mark.parametrize("policy, types, possible", [
+        (SubAgentPolicy(), TYPES, False),
+        (SubAgentPolicy(), BACKGROUND_TYPES, True),
+        (SubAgentPolicy(background_by_default=True), TYPES, True),
+        (SubAgentPolicy(background_per_call=True), TYPES, True),
+        (SubAgentPolicy(background_by_default=True), {
+            "lead": AgentConfig(name="lead", prompt="p", sub_agents=["researcher"]),
+            "researcher": AgentConfig(name="researcher", prompt="p", background=False),
+        }, False),
+    ])
+    def test_whether_the_root_may_start_one(self, policy, types, possible):
+        made = delegations(answering()[0], policy=policy, types=types)
+        root = "lead" if "lead" in types else "coordinator"
+        assert made.background_possible(root) is possible
+        assert made.background_possible(root, root=False) is False
+
+    def test_the_roots_offer_notes_its_background_types(self):
+        made = delegations(answering()[0], types=BACKGROUND_TYPES)
+
+        offer = made.task_offer("lead", 0)
+
+        types = made.sub_agents("lead")
+        assert offer.parameters == task_parameters(types, background={"researcher"})
+        assert offer.description == task_description(
+            types, SubAgentPolicy(), background={"researcher"}, warn=False
+        )
+
+    def test_a_sub_agents_offer_notes_none(self):
+        made = delegations(answering()[0], types=BACKGROUND_TYPES)
+
+        offer = made.task_offer("writer", 1)
+
+        assert offer.description == task_description(
+            made.sub_agents("writer"), SubAgentPolicy(), warn=False
+        )
+        assert "background" not in offer.parameters["properties"]
+
+    def test_the_per_call_choice_is_the_roots_alone(self):
+        made = delegations(
+            answering()[0], types=BACKGROUND_TYPES,
+            policy=SubAgentPolicy(background_per_call=True),
+        )
+        assert "background" in made.task_offer("lead", 0).parameters["properties"]
+        assert "background" not in made.task_offer("writer", 1).parameters["properties"]
 
 
 class TestTheOffersWarning:

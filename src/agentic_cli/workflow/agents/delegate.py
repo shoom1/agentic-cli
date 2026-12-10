@@ -162,6 +162,8 @@ from agentic_cli.workflow.agents.envelope import (
 from agentic_cli.workflow.agents.outcome import CUT, REFUSAL_ERROR, REFUSED, cut_off_warning
 from agentic_cli.workflow.agents.policy import AgentLimits
 from agentic_cli.workflow.agents.runs import (
+    BACKGROUND,
+    BLOCKING,
     INSTANCE_CLOSED,
     INSTANCE_IDLE,
     INSTANCE_RUNNING,
@@ -216,8 +218,6 @@ if TYPE_CHECKING:
 
 logger = Loggers.workflow()
 
-#: How a run its parent's ``task`` call starts runs: the parent waits for it.
-BLOCKING = "blocking"
 #: The longest error text a failed run's log line carries.
 _MAX_LOGGED_ERROR = 500
 #: A ``task`` call's error result once its turn has started the most runs it
@@ -384,6 +384,10 @@ class StartRequest:
             ``task`` call or a skill, the root for the user's start; its
             tools and model are the run's. None (or any value, for another
             type): none.
+        background: The root's per-call choice, from ``task``'s ``background``
+            argument: True to run in the background, False to wait. None: the
+            type's own ``background``, else the policy's
+            ``background_by_default``.
     """
 
     agent_type: str
@@ -398,6 +402,7 @@ class StartRequest:
     tools: frozenset[str] | None = None
     model: str | None = None
     based_on: str | None = None
+    background: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -777,6 +782,41 @@ class Delegations:
                 offered[name] = config
         return offered
 
+    def mode_for(
+        self, config: AgentConfig, *, root: bool, requested: bool | None = None
+    ) -> str:
+        """How a delegation to ``config`` runs: ``BACKGROUND`` or ``BLOCKING``.
+
+        Decided once, at the start. Only the root's delegations run in the
+        background; a sub-agent's always wait. For the root, the first that
+        is set wins: ``requested`` (``task``'s ``background``, read only when
+        the policy offers it per call), the type's own ``background``, the
+        policy's ``background_by_default``.
+        """
+        if not root:
+            return BLOCKING
+        if requested is not None and self.policy.background_per_call:
+            wanted = requested
+        elif config.background is not None:
+            wanted = config.background
+        else:
+            wanted = self.policy.background_by_default
+        return BACKGROUND if wanted else BLOCKING
+
+    def background_possible(self, agent: str, *, root: bool = True) -> bool:
+        """Whether a run of ``agent`` may start a run that works in the background.
+
+        Only the root may: with the policy's per-call choice and any type
+        its ``task`` offers, or with a type its ``task`` offers that runs in
+        the background for it.
+        """
+        if not root or agent not in self._types:
+            return False
+        types = self.offered(agent, 0)
+        if types and self.policy.background_per_call:
+            return True
+        return any(self.mode_for(config, root=True) == BACKGROUND for config in types.values())
+
     def task_offer(
         self, caller_agent: str, depth: int, *, warn: bool = False
     ) -> TaskOffer | None:
@@ -784,16 +824,24 @@ class Delegations:
 
         Both backends declare ``task`` from this: the schema and description
         of ``offered``'s types, with the sentence that sub-agents cannot
-        start sub-agents when what the run starts could not.
+        start sub-agents when what the run starts could not, and, for the
+        root, which types run in the background for it and the per-call
+        ``background`` argument when the policy offers it.
         """
         types = self.offered(caller_agent, depth)
         if not types:
             return None
         own = self._types[caller_agent].sub_agents
+        root = depth == 0
         return task_offer(
             types, self.policy,
             depth_sentence=depth_sentence_applies(types, own, depth, self.policy),
             warn=warn,
+            background=[
+                name for name, config in types.items()
+                if self.mode_for(config, root=root) == BACKGROUND
+            ],
+            per_call=root and self.policy.background_per_call,
         )
 
     async def delegate(self, request: DelegationRequest) -> Delegated:
@@ -805,9 +853,11 @@ class Delegations:
         in ``start``, started by the calling run.
         """
         depth = request.caller.depth if request.caller is not None else 0
+        per_call = depth == 0 and self.policy.background_per_call
         try:
             config, brief = read_brief(
-                request.arguments, self.offered(request.caller_agent, depth)
+                request.arguments, self.offered(request.caller_agent, depth),
+                background=per_call,
             )
             based_on = request.caller_agent if self._is_general(config.name) else None
             own = (
@@ -821,6 +871,7 @@ class Delegations:
             agent_type=config.name, brief=brief, started_by=started_by(request.caller),
             caller=request.caller, call_id=request.call_id, state=request.state,
             history=request.history, tools=tools, model=model, based_on=based_on,
+            background=request.arguments.get("background") if per_call else None,
         ))
 
     async def start(self, request: StartRequest) -> Delegated:
