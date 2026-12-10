@@ -21,7 +21,8 @@ new runs start.
 A cancel never loses or leaks a slot: a waiter cancelled leaves the heap
 (one handed a slot in the tick it was cancelled hands it to the next); a
 holder releases in its ``finally``; a run cancelled while its slot is lent
-does not take it back, and its release is then nothing.
+takes it back only if the cancel does not stop it (a timeout around the
+wait, which its task goes on from); stopped, its release is then nothing.
 
 Not ``asyncio.Semaphore``: it wakes its waiters in arrival order, with no
 priority. All of it runs on the event loop; nothing here blocks.
@@ -34,6 +35,7 @@ import heapq
 import itertools
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 #: A run taking its slot back, after waiting on its children or the user.
 RETURNING = 0
@@ -173,7 +175,11 @@ class SlotPool:
 
     @asynccontextmanager
     async def lent(
-        self, slot: Slot, *, on_wait: Callable[[], None] | None = None
+        self,
+        slot: Slot,
+        *,
+        on_wait: Callable[[], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
     ) -> AsyncIterator[None]:
         """Lend ``slot`` for the block, while its run waits on its children or the user.
 
@@ -185,16 +191,23 @@ class SlotPool:
         is free): the run's wait is over, and it now waits for its slot. A
         lend that starts while another of the run's waits is taking the slot
         back keeps it lent: that wait ends without it, and this one takes it
-        back. A lend that ends in a cancel takes nothing back: its run is
-        being stopped, and its ``release`` is then nothing. So a cancel that
-        does not stop the run gives the slot up for the rest of it: an app's
-        tool that puts ``asyncio.wait_for`` or ``asyncio.timeout`` around a
-        question (``request_user_input``) and goes on when the timeout fires
-        leaves its run working without a slot (another run may have it, so
-        more than ``size`` work at once), and the run says
-        ``input_required`` until its next question is answered, when it says
-        ``running`` again, still without a slot, or until it ends. An error
-        is no cancel: the run goes on, with its slot back.
+        back. An error is no cancel: the run goes on, with its slot back.
+
+        A cancel that ends the last lend, or the wait to take the slot
+        back, may stop the run or not: an app's tool that puts
+        ``asyncio.wait_for`` or ``asyncio.timeout`` around a question
+        (``request_user_input``) goes on when the timeout fires. The slot
+        stays lent until the task has gone through the cancel: once it works
+        on with no cancel left, or ends otherwise than cancelled, the slot is
+        taken back at ``RETURNING`` (at once when a slot is free, else ahead
+        of the runs that have not started, the run working on meanwhile:
+        it is past the block, where nothing makes it wait) and
+        ``on_resume``, when given, is called; once the task ends
+        cancelled, nothing is taken back (its run is being stopped), and
+        its ``release`` is then nothing. Which it is, is seen after the
+        step in which the task took the cancel (a timeout withdraws its own
+        as it exits), else as the task ends (a tool call's own task, on
+        both backends).
 
         Raises:
             ValueError: ``slot`` is another pool's.
@@ -214,18 +227,23 @@ class SlotPool:
         except asyncio.CancelledError:
             slot._lends -= 1
             if slot._lends == 0 and slot._state == _LENT:
-                slot._state = _RELEASED
+                self._after_cancel(slot, on_resume)
             raise
         except BaseException:
             slot._lends -= 1
             if slot._lends == 0:
-                await self._take_back(slot, on_wait)
+                await self._take_back(slot, on_wait, on_resume)
             raise
         slot._lends -= 1
         if slot._lends == 0:
-            await self._take_back(slot, on_wait)
+            await self._take_back(slot, on_wait, on_resume)
 
-    async def _take_back(self, slot: Slot, on_wait: Callable[[], None] | None = None) -> None:
+    async def _take_back(
+        self,
+        slot: Slot,
+        on_wait: Callable[[], None] | None = None,
+        on_resume: Callable[[], None] | None = None,
+    ) -> None:
         """A lent ``slot`` held again, at ``RETURNING``; nothing for one handed back or released.
 
         A take-back in the heap the slot no longer needs (a child handed it
@@ -236,7 +254,8 @@ class SlotPool:
         slot, and a take-back queued meanwhile (a wait of the run that
         started and ended in between) is withdrawn. So a run's slot has at
         most one take-back waiting for a slot, and none once it is held.
-        ``on_wait`` is called if it has to wait.
+        ``on_wait`` is called if it has to wait; a cancel of that wait is
+        a lend's (``_after_cancel``).
         """
         if slot._state != _LENT:
             return
@@ -244,8 +263,12 @@ class SlotPool:
             took = await self._take(RETURNING, slot, on_wait)
         except asyncio.CancelledError:
             if slot._state == _LENT and slot._lends == 0:
-                slot._state = _RELEASED
+                self._after_cancel(slot, on_resume)
             raise
+        self._came_back(slot, took)
+
+    def _came_back(self, slot: Slot, took: bool) -> None:
+        """``slot``'s take-back is over: handed a slot (``took``) or withdrawn (``_take_back``)."""
         if not took:
             return
         if slot._state != _LENT or slot._lends > 0:
@@ -255,6 +278,63 @@ class SlotPool:
         # A take-back another wait of the run queued while this one was
         # being handed the slot: the slot is back, so it ends without one.
         self._withdraw(slot)
+
+    def _after_cancel(self, slot: Slot, on_resume: Callable[[], None] | None) -> None:
+        """A cancel ended ``slot``'s last lend, or its take-back's wait, in this task:
+        settled once it is known whether the task goes on (``_settle``)."""
+        task = asyncio.current_task()
+        if task is None:  # pragma: no cover - a lend is awaited in a task
+            slot._state = _RELEASED
+            return
+        asyncio.get_running_loop().call_soon(self._settle, slot, task, on_resume)
+
+    def _settle(
+        self,
+        slot: Slot,
+        task: asyncio.Task[Any],
+        on_resume: Callable[[], None] | None,
+    ) -> None:
+        """``slot`` taken back if ``task`` went on from the cancel (``lent``); nothing
+        if the cancel ended it.
+
+        After the step in which ``task`` took the cancel: it works on with
+        no cancel left, or has ended otherwise than cancelled, and the slot
+        is taken back (``_resume``); it has ended cancelled, and nothing is;
+        it still goes through a cancel, and this is asked again as it ends.
+        Nothing either for a slot its run held again, released, lent again
+        or is taking back meanwhile.
+        """
+        if slot._state != _LENT or slot._lends > 0 or slot._back is not None:
+            return
+        if not task.done() and task.cancelling():
+            task.add_done_callback(lambda ended: self._settle(slot, ended, on_resume))
+            return
+        if task.done() and task.cancelled():
+            return
+        self._resume(slot, on_resume)
+
+    def _resume(self, slot: Slot, on_resume: Callable[[], None] | None) -> None:
+        """``slot``'s run goes on after a cancel: the slot taken back at ``RETURNING``,
+        at once when one is free, else by a take-back in the heap that no
+        task awaits (its run works on), which ``_came_back`` ends as
+        ``_take_back``'s; then ``on_resume``."""
+        if self._free > 0:
+            self._free -= 1
+            slot._state = _HELD
+        else:
+            future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+            entry = (RETURNING, next(self._arrivals), future)
+            heapq.heappush(self._waiters, entry)
+            slot._back = entry
+
+            def handed(done: asyncio.Future[bool]) -> None:
+                if slot._back is entry:
+                    slot._back = None
+                self._came_back(slot, done.result())
+
+            future.add_done_callback(handed)
+        if on_resume is not None:
+            on_resume()
 
     async def _take(
         self,
