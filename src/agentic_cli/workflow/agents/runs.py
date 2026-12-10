@@ -831,6 +831,14 @@ def _run_from(value: Any) -> RunRecord:
     ):
         raise TypeError("a run's usage, brief or tasks")
     ended = _get(value, "ended", str, _NONE)
+    status = _get(value, "status", str)
+    cancelled_by = _get(value, "cancelled_by", str, _NONE)
+    from agentic_cli.workflow.agents.envelope import CANCELLED_BY
+
+    if status == RUN_CANCELLED and cancelled_by not in CANCELLED_BY:
+        # Its envelope names who cancelled it: a record that does not say is
+        # no record, as any other value that cannot be read.
+        raise ValueError(f"a cancelled run that names no one who cancelled it: {cancelled_by!r}")
     return RunRecord(
         ref=RunRef(
             agent=_get(value, "agent", str),
@@ -841,7 +849,7 @@ def _run_from(value: Any) -> RunRecord:
         ),
         call_id=_get(value, "call_id", str, _NONE),
         title=_get(value, "title", str),
-        status=_get(value, "status", str),
+        status=status,
         started=_time(value["started"]),
         ended=_time(ended) if ended is not None else None,
         result=_get(value, "result", str),
@@ -851,7 +859,7 @@ def _run_from(value: Any) -> RunRecord:
         brief=dict(brief),
         started_by=_get(value, "started_by", str, _NONE),
         mode=_get(value, "mode", str),
-        cancelled_by=_get(value, "cancelled_by", str, _NONE),
+        cancelled_by=cancelled_by,
         plan=_get(value, "plan", str),
         tasks=[dict(task) for task in tasks],
         input=_get(value, "input", str),

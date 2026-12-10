@@ -9499,6 +9499,8 @@ class TestTheBackgroundNotice:
 
         assert await told(crew) == []
         assert crew.requests("coordinator") == 3
+        # No turn at all: only the user's and the one notice began one.
+        assert crew.manager.usage.turns == 2
 
     async def test_a_run_that_ends_during_its_notice_is_the_next_notice(self, make_crew):
         """The runs marked told are those the notice names; one that ends
@@ -9625,6 +9627,166 @@ class TestTheBackgroundNotice:
         assert crew.requests("coordinator") == 2
 
 
+class TestTheBackgroundNoticeInDetail:
+    """What the notice turn does with each run it names: their order, every
+    status, the envelopes it takes, the turn it makes when cancelled."""
+
+    async def test_the_envelopes_are_in_the_order_the_runs_ended(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started X."),
+                         calls(delegate("researcher", "Find Y.", "c2")), says("Started Y."),
+                         says("Both back.")],
+            researcher=[calls(use("contract_hold", "r1")), says("Y is 7."), says("X is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: len(crew.manager.untold_background()) == 1)  # Y ended first
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+        await told(crew)
+
+        header, ask, *bodies = notice_lines(crew)
+        assert [json.loads(body)["run"] for body in bodies] == ["researcher-2#1", "researcher-1#1"]
+
+    @pytest.mark.parametrize("by", ["parent", "user"])
+    async def test_a_cancelled_run_is_told_with_who_cancelled_it(self, make_crew, by):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("It was stopped.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        assert crew.cancel("researcher-1#1", by=by, error="no longer needed") is True
+        await until(lambda: not crew.background())
+
+        await told(crew)
+
+        header, ask, body = notice_lines(crew)
+        read = json.loads(body)
+        assert (read["status"], read["cancelled_by"], read["success"]) == (
+            RUN_CANCELLED, by, False,
+        )
+
+    async def test_a_run_the_root_stopped_is_told_too(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         calls(stop("researcher-1", "s1")), says("Stopped it."),
+                         says("Noted.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        await asyncio.wait_for(crew.turn("Stop it."), 10)
+        await until(lambda: not crew.background())
+
+        assert texts_of(await told(crew)) == ["Noted."]
+
+        header, ask, body = notice_lines(crew)
+        read = json.loads(body)
+        assert (read["run"], read["status"], read["cancelled_by"]) == (
+            "researcher-1#1", RUN_CANCELLED, "parent",
+        )
+
+    async def test_a_failed_run_is_told_with_its_error(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("It failed.")],
+            researcher=[fails("max_tokens: 100000 > 64000")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        await told(crew)
+
+        header, ask, body = notice_lines(crew)
+        read = json.loads(body)
+        assert (read["status"], read["success"]) == (RUN_FAILED, False)
+        assert "max_tokens: 100000 > 64000" in read["error"]
+
+    async def test_a_blocking_run_under_a_background_run_is_not_told(self, make_crew):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("middle",)),
+             agent("middle", sub_agents=("leaf",), background=True),
+             agent("leaf")],
+            coordinator=[calls(delegate("middle", "Plan X.", "c1")), says("Started."),
+                         says("Planned.")],
+            middle=[calls(delegate("leaf", "One.", "m1")), says("Planned it.")],
+            leaf=[says("1.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        assert [(r.ref.run, r.told) for r in crew.records()] == [
+            ("middle-1#1", False), ("leaf-1#1", None),
+        ]
+        await told(crew)
+
+        header, ask, body = notice_lines(crew)
+        assert json.loads(body)["run"] == "middle-1#1"
+        assert [(r.ref.run, r.told) for r in crew.records()] == [
+            ("middle-1#1", True), ("leaf-1#1", None),
+        ]
+
+    async def test_the_envelopes_are_taken_when_told_and_forgotten_with_the_conversation(
+        self, make_crew
+    ):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Back.")],
+            researcher=[says("X is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        assert list(crew.manager._background_results) == [(crew.conversation, "researcher-1#1")]
+
+        await told(crew)
+
+        assert crew.manager._background_results == {}
+
+    async def test_a_deleted_conversation_forgets_its_untold_envelopes(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[says("X is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        assert crew.manager._background_results
+
+        assert await crew.manager.delete_session(SESSION, user_id=USER) is True
+
+        assert crew.manager._background_results == {}
+
+    async def test_a_notice_turn_cancelled_midway_has_told_its_runs(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         calls(use("contract_block", "n1")), says("[never asked]")],
+            researcher=[says("X is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        notice = asyncio.create_task(told(crew))
+        await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+
+        notice.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await notice
+
+        assert crew.manager.untold_background() == []
+        await crew.manager._agent_records_written(crew.conversation)
+        stored = await crew.manager._load_agent_records(crew.conversation)
+        assert [run["told"] for run in stored["runs"]] == [True]
+
+
 class TestTheBackgroundNoticeAcrossARestart:
     """``told`` is kept with the records, so a run is told once across a
     restart; a run that ended untold is told after it from its record; a
@@ -9710,3 +9872,32 @@ class TestTheBackgroundNoticeAcrossARestart:
         await second.manager._agent_records_written(second.conversation)
         stored = await second.manager._load_agent_records(second.conversation)
         assert [run["told"] for run in stored["runs"]] == [True]
+
+    async def test_records_with_a_cancelled_run_that_names_no_one_are_ignored(
+        self, make_crew
+    ):
+        first = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(first.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        assert first.cancel("researcher-1#1", by="parent", error="no longer needed") is True
+        await until(lambda: not first.background())
+        await first.manager._agent_records_written(first.conversation)
+        data = await first.manager._load_agent_records(first.conversation)
+        data["runs"][0]["cancelled_by"] = "nobody"
+        await first.manager._save_agent_records(first.conversation, data)
+        await first.manager.cleanup()
+        second = make_crew(background_team(), store="sqlite", coordinator=[says("[never asked]")])
+        await second.manager.initialize_services()
+
+        with capture_logs() as logs:
+            await second.manager.load_session(SESSION, user_id=USER)
+
+        assert [log["event"] for log in logs if log["event"] == "subagent_records_ignored"] == [
+            "subagent_records_ignored"
+        ]
+        assert second.manager.untold_background() == []
+        assert await told(second) == []

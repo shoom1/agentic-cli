@@ -1467,14 +1467,26 @@ class BaseWorkflowManager(ABC):
                 ``_deliver_notice``), raised as iteration starts, before any
                 turn.
         """
-        if type(self)._deliver_notice is BaseWorkflowManager._deliver_notice:
-            raise NotImplementedError(
-                f"{type(self).__name__} cannot tell its root agent a notice (tell_root)."
-            )
+        self._require_notices("tell_root")
         async with self._turn(session_id, user_id) as ref:
-            async with contextlib.aclosing(self._deliver_notice(text, ref)) as events:
+            async with self._delivering(text, ref) as events:
                 async for event in events:
                     yield event
+
+    def _require_notices(self, entry: str) -> None:
+        """Raise ``NotImplementedError`` unless the backend delivers notices (``_deliver_notice``)."""
+        if type(self)._deliver_notice is BaseWorkflowManager._deliver_notice:
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot tell its root agent a notice ({entry})."
+            )
+
+    @contextlib.asynccontextmanager
+    async def _delivering(
+        self, text: str, ref: SessionRef
+    ) -> AsyncGenerator[AsyncGenerator[WorkflowEvent, None], None]:
+        """The events of ``_deliver_notice(text, ref)``, closed (the run stopped) as the block ends."""
+        async with contextlib.aclosing(self._deliver_notice(text, ref)) as events:
+            yield events
 
     def untold_background(
         self, session_id: str | None = None, user_id: str | None = None
@@ -1513,10 +1525,7 @@ class BaseWorkflowManager(ABC):
                 ``_deliver_notice``), raised as iteration starts, before any
                 turn.
         """
-        if type(self)._deliver_notice is BaseWorkflowManager._deliver_notice:
-            raise NotImplementedError(
-                f"{type(self).__name__} cannot tell its root agent a notice (tell_background)."
-            )
+        self._require_notices("tell_background")
         if not self.untold_background(session_id, user_id):
             return
         async with self._turn(session_id, user_id) as ref:
@@ -1525,7 +1534,7 @@ class BaseWorkflowManager(ABC):
                 return
             text = self._background_notice(ref, untold)
             self.agent_runs.mark_told(ref, [record.ref.run or "" for record in untold])
-            async with contextlib.aclosing(self._deliver_notice(text, ref)) as events:
+            async with self._delivering(text, ref) as events:
                 async for event in events:
                     yield event
 
@@ -1535,14 +1544,19 @@ class BaseWorkflowManager(ABC):
         A run this manager holds an envelope of is told with it. An
         interrupted run it holds none of ended in an earlier process (the
         exit's release, or a process that was gone): it is named in the
-        sentence for the runs the app closed under.
+        sentence for the runs the app closed under. The kept envelopes are
+        taken once the text is built, so a failure leaves them.
         """
         ended: list[RunRecord] = []
         interrupted: list[RunRecord] = []
         envelopes: dict[str, dict[str, Any]] = {}
         for record in untold:
             run = record.ref.run or ""
-            kept = self._background_results.pop((ref, run), None)
+            kept = self._background_results.get((ref, run))
+            # A run a backend switch interrupted, told after its conversation
+            # is reopened in this process, has no envelope here either (it
+            # stayed with the released manager): it is named with the
+            # closed-app sentence, its advice still holding.
             if kept is None and record.status == RUN_INTERRUPTED:
                 interrupted.append(record)
                 continue
@@ -1552,6 +1566,8 @@ class BaseWorkflowManager(ABC):
             )
         text = background_notice(ended, interrupted, envelopes=envelopes)
         assert text is not None  # untold is not empty
+        for record in untold:
+            self._background_results.pop((ref, record.ref.run or ""), None)
         return text
 
     async def _deliver_notice(
