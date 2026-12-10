@@ -1685,10 +1685,9 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   it waits `queued` to take its slot back if another run works in it; a
   tool that puts a timeout around a
   question, `asyncio.wait_for` or `asyncio.timeout` around
-  `request_user_input`, and goes on when it fires gives its run's slot up
-  for the rest of the run, which works on without one and says
-  `input_required` until its next question is answered, then `running`,
-  still without a slot, or until it ends); an agent's own
+  `request_user_input`, and goes on when it fires has its run take the slot
+  back as it goes on, ahead of the runs that have not started, and say
+  `running` again); an agent's own
   `limits=AgentLimits(...)` lies over the policy's, field by field. A run's
   last allowed model call is told to answer with what it has, and the run
   completes `partial` (`step limit reached`); past its time, or past its
