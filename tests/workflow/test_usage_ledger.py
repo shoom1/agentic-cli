@@ -15,6 +15,7 @@ from agentic_cli.workflow.sessions import (
     SessionRef,
     close_turn_scope,
     get_active_run,
+    in_background_run,
     open_turn_scope,
     reset_active_run,
     reset_active_turn,
@@ -187,6 +188,25 @@ class TestTheLedger:
         outlived.run(ledger.record, usage(10, 1))
 
         assert ledger.rows[0].turn is None
+
+    def test_a_background_runs_call_carries_none(self):
+        # Its span is its own (its limits), not one of the conversation's turns.
+        ledger = UsageLedger(CONVERSATION)
+        turn = set_active_turn(CONVERSATION)
+        ledger.begin_turn()
+        in_the_turn = open_turn_scope()
+        assert in_background_run() is False
+        background = open_turn_scope(background=True)
+        try:
+            assert in_background_run() is True
+            ledger.record(usage(10, 1))
+        finally:
+            close_turn_scope(background)
+            close_turn_scope(in_the_turn)
+            reset_active_turn(turn)
+
+        assert ledger.rows[0].turn is None
+        assert in_background_run() is False
 
 
 class TestTheLedgers:

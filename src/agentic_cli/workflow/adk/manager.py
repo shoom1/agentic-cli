@@ -622,16 +622,19 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         which declares for each request what the run that asks may start, and
         whose calls run each sub-agent on that type's own runner
         (``_run_agent``); with
-        ``SubAgentPolicy.follow_ups`` it also gets ``message_agent``,
-        ``stop_agent`` and ``check_agents`` (``FollowUpTool``). Only the root's
+        ``SubAgentPolicy.follow_ups``, or, for the root, when a run it starts
+        may work in the background (``Delegations.background_possible``), it
+        also gets ``message_agent``, ``stop_agent`` and ``check_agents``
+        (``FollowUpTool``). Only the root's
         long-running tools are wrapped: a pending one would pause a
         sub-agent's run for good.
 
         Raises:
             AgentGraphError: A delegating agent's own tools include one named
-                ``task``, its delegation tool's name, or, with ``follow_ups``,
-                one named like one of the parent's other tools (its MCP tools,
-                known only once they connect, excepted).
+                ``task``, its delegation tool's name, or, with ``follow_ups`` (or
+                for a root that may start a background run), one named like one
+                of the parent's other tools (its MCP tools, known only once
+                they connect, excepted).
         """
         built = build_adk_model(
             model if model is not None else self._resolved_models[config.name],
@@ -651,7 +654,9 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
             tools = [*tools, TaskTool(
                 config.name, lambda: self._delegations, root=root, warn=model is None,
             )]
-            if self.subagent_policy.follow_ups:
+            if self.subagent_policy.follow_ups or self._delegations.background_possible(
+                config.name, root=root
+            ):
                 clash = next((name for name in FOLLOW_UP_TOOLS if name in names), None)
                 if clash is not None:
                     raise AgentGraphError(
@@ -1513,7 +1518,8 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
             logger.debug("left_open_calls_answered", count=sum(
                 len(event.content.parts) for event in answers
             ))
-        self._open_calls.clear(get_active_turn())
+        active = get_active_turn()
+        self._open_calls.clear(active, spare=self._background_instances(active))
         return session
 
     async def _answer_unsealed(self, ref: SessionRef) -> None:
@@ -1543,7 +1549,7 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
                 "unsealed_calls_not_answered", error_type=type(error).__name__, exc_info=error,
             )
         finally:
-            self._open_calls.clear(ref)
+            self._open_calls.clear(ref, spare=self._background_instances(ref))
 
     def _seed_outside_content(self, ref: SessionRef, session: Session) -> dict[str, Any]:
         """Seed the marks from the session's state; the state delta a turn writes.
@@ -1717,9 +1723,9 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
                     self._open_calls.cancelled(ref)
                     await asyncio.shield(self._answer_unsealed(ref))
                 elif failure is None:
-                    self._open_calls.clear(ref)
+                    self._open_calls.clear(ref, spare=self._background_instances(ref))
                 else:
-                    self._open_calls.failed(ref)
+                    self._open_calls.failed(ref, spare=self._background_instances(ref))
 
         # Drain any remaining LLM events after processing completes
         if self._llm_logging_plugin:

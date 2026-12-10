@@ -414,6 +414,47 @@ class TestAnInstancesCallsOutliveItsRun:
         assert calls._finished == {} and calls._asking == {}
 
 
+class TestABackgroundInstancesCalls:
+    """``spare``: a turn's end, or a failed turn's, keeps the calls of the
+    instances working in the background: their runs go on, and a stop of
+    one later answers them from the record."""
+
+    def test_a_turn_that_ends_keeps_them(self):
+        calls = OpenCalls()
+        with turn_of(ref("a")):
+            calls.finished("c1", "the root's")
+            with run_as(RESEARCHER):
+                calls.finished("r1", "the lookup")
+                cancelled_at_its_prompt(calls, "r2")
+            with run_as(OTHER):
+                calls.finished("r9", "another's")
+
+        calls.clear(ref("a"), spare={"researcher-1"})
+
+        with turn_of(ref("a")):
+            assert calls.recorded("c1", run=None) is None
+            assert calls.recorded("r9", run="researcher-2#1") is None
+            assert calls.recorded("r1", run="researcher-1#1") == "the lookup"
+            with run_as(RESEARCHER):
+                assert calls.answer("r2", by_user=True) == interrupted(NOT_RUN)
+        calls.clear(ref("a"))
+        assert calls._finished == {} and calls._asking == {}
+
+    def test_a_failed_turn_keeps_their_prompt_marks(self):
+        calls = OpenCalls()
+        with turn_of(ref("a")):
+            with run_as(RESEARCHER):
+                cancelled_at_its_prompt(calls, "r2")
+            cancelled_at_its_prompt(calls, "c2")
+
+        calls.failed(ref("a"), spare={"researcher-1"})
+
+        with turn_of(ref("a")):
+            assert calls.answer("c2", by_user=False) == interrupted(INTERRUPTED)
+            with run_as(RESEARCHER):
+                assert calls.answer("r2", by_user=True) == interrupted(NOT_RUN)
+
+
 class TestACallNotRunSaysWhy:
     """A call left at its prompt when its run was stopped is told what
     stopped the run: the user (``NOT_RUN``, as before), or its parent, its

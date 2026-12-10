@@ -123,6 +123,17 @@ class SlotPool:
         await self._take(priority)
         return Slot(self)
 
+    def try_acquire(self) -> Slot | None:
+        """A free slot now, or None: what a start that must answer at once takes.
+
+        A slot handed to a waiter is not free, so this never takes one a
+        waiter is owed.
+        """
+        if self._free == 0:
+            return None
+        self._free -= 1
+        return Slot(self)
+
     def release(self, slot: Slot) -> None:
         """Give ``slot`` back: to the first waiter, else it is free.
 

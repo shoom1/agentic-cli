@@ -1294,6 +1294,7 @@ configs = [coordinator, researcher, analyst]
 | `continuable` | bool | Whether an instance of this agent takes follow-ups after its run (`True`, the default) or is closed when its run ends (`False`, one-shot); see [Sub-agent context](#sub-agent-context). Not `False` on the root |
 | `spawnable_by` | frozenset[str] \| None | Who may start this agent at run time besides its parent: a set of `"agent"` (another agent's `task` call), `"skill"` and `"user"`, each also enabled by the app's `SubAgentPolicy.spawn_sources`; `None` (the default): only its parent. One in no `sub_agents` list is a free type, never the root; see [Sub-agent context](#sub-agent-context). Not on the root |
 | `model_choices` | tuple[str, ...] | The models a delegation may run this agent on instead of its own (`task`'s `model`): references, bare ids or roles, as `model` takes them (`("fast",)`); each is resolved, with the agent's `model_settings`, and given its own context numbers at startup. Empty (the default): its own model alone; see [Sub-agent context](#sub-agent-context). Not on the root |
+| `background` | bool \| None | Whether the main agent's delegation to this agent runs in the background (`task` returns at once; the result comes later) or blocking; `None` (the default): the policy's `background_by_default`. A sub-agent's delegation to it is blocking; see [Sub-agent context](#sub-agent-context). Not on the root |
 
 The agent graph is validated before anything is allocated — ahead of model
 discovery and service creation. Duplicate names, unknown `sub_agents`
@@ -1565,6 +1566,35 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   `</agents>`, at most 2,000 characters. The list is taken once and kept, as
   the memory index is, so the prompt stays cached: it is taken again when the
   conversation is opened, after a summary and after `/compact`.
+- **Background runs.** The main agent's delegation to a type runs in the
+  background when the type says so (`AgentConfig(..., background=True)`, or
+  `background: true` in a YAML file), else when the policy does
+  (`SubAgentPolicy(background_by_default=True)`); only the main agent's
+  delegations can, a sub-agent's always wait. `task` then returns at once,
+  `{"success": true, "agent": "researcher-1", "run": "researcher-1#1",
+  "status": "running"}`, and the run works on after the turn: the end of the
+  turn and Ctrl+C leave it working, and a second turn runs beside it. With
+  `SubAgentPolicy(background_per_call=True)` the main agent's `task` takes a
+  `background` argument (true or false, left out: the agent's own default) to
+  choose for one call. At most `max_background` (4) runs work in a
+  conversation's background trees (a background run and every run under it,
+  in slots of their own, apart from `max_active`'s); a start past it is
+  `queued` at once, with a note, and starts by itself. `task`'s description
+  notes each type that runs in the background for the main agent and states
+  the limit. A main agent that can start one has `message_agent`,
+  `stop_agent` and `check_agents` and its roster without `follow_ups`: a
+  message to an idle background instance starts its next run in the
+  background too, and a skill whose type runs there answers `load_skill`
+  with the start result. A background run's questions and permission prompts
+  reach no one yet (a question fails, a prompt is denied). A release (a model
+  switch, a backend switch, closing the app) ends it `interrupted`, waiting up
+  to 5 seconds, and it can be continued. Its result is read with
+  `check_agents` or `/agents`.
+
+  ```python
+  researcher = AgentConfig(name="researcher", prompt="Find facts.", background=True)
+  coordinator = AgentConfig(name="coordinator", prompt="Lead.", sub_agents=["researcher"])
+  ```
 - **The user's control.** `/agents` picks a sub-agent and opens its view, as
   `/agent <id>` does (next bullet);
   `/agent new <type> <objective>` starts a new one of a type the app lets you
@@ -1745,6 +1775,7 @@ are `AgentConfig`'s, and an unknown one is an error:
 | `brief_required`, `limits`, `continuable` | As on `AgentConfig`: `brief_required: [objective, deliverable]`, `limits: {max_model_calls: 30, timeout: 600, max_tokens: 200000}` (each limit read as written), `continuable: false` (one-shot) |
 | `spawnable_by` | Who may start it at run time, a list: `spawnable_by: [agent]` (read as a set; with no `sub_agents` naming it, a free type) |
 | `model_choices` | The models a delegation may run it on instead of its own, a list: `model_choices: [fast]` (read as a tuple) |
+| `background` | `true` or `false`: the main agent's delegation to it runs in the background or blocking; left out, the policy's `background_by_default` |
 | `include_state_tools` | `true` by default: the plan and task tools are added |
 
 - **A tool is a name, resolved when the manager is built.** A bare name is
@@ -1794,7 +1825,9 @@ attempt is rolled back), `cleanup()`, `reinitialize()` and the one release
 they all run (`_release_resources`). The release marks the manager
 uninitialized, takes what the backend holds, closes the services, then closes
 the rest in one task of its own, in a fixed order, awaited under a shield:
-Ctrl+C during a model switch stops only the wait, and nothing is left open. A
+Ctrl+C during a model switch stops only the wait, and nothing is left open.
+The release (and the hand-over of services to another backend's manager) first
+ends the sub-agent runs working in the background `interrupted`. A
 model switch (`reinitialize(preserve_sessions=True)`) keeps the conversation's
 session store and services, also when it fails. A backend of your own
 implements `backend_type`, `_get_state_tools`, `_do_initialize` (its build)
@@ -1824,7 +1857,8 @@ agent is processing: it cancels the CLI's input handler, which runs every
 turn, so a stopped turn raises `asyncio.CancelledError`. Cancelling the caller cancels and awaits the event
 consumer before the turn is torn down; the boxes the request's processing
 opened end with it, and `Operation cancelled...` says once that the request
-was stopped. The whole request stops, its sub-agents too, and every tool call
+was stopped. The whole request stops, its sub-agents too (a sub-agent run
+working in the background is no part of it and works on), and every tool call
 the model made is given one result, so the next turn starts from a history
 every provider accepts: a call that finished keeps its result, a running one
 is answered "Interrupted by the user before it finished; it may have partly

@@ -733,8 +733,12 @@ class WorkflowController:
             await self._cleanup_manager(new_workflow)
             raise RuntimeError("WorkflowController is closed")
         if loan is not None:
-            # Not given on a failure or a cancel (the give itself is all at
-            # once, after its locks): the old manager keeps them, and runs on.
+            # Not given on a failure or a cancel (the give waits up to
+            # BACKGROUND_RELEASE_WAIT under its locks for the old manager's
+            # background runs to end, then moves all at once): the old manager
+            # keeps them, and runs on, but a cancel there leaves its
+            # background runs ending ``interrupted`` (the interrupt finishes
+            # in its own task).
             try:
                 await old_workflow.give_services(loan)
             except asyncio.CancelledError:

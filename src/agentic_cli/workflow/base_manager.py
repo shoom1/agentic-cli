@@ -77,6 +77,7 @@ from agentic_cli.workflow.agents.runs import (
     RUN_END_STATUSES,
     RUN_STARTED,
     AgentRuns,
+    run_instance,
 )
 from agentic_cli.workflow.agents.spawn import GENERAL_PURPOSE, can_have_children
 from agentic_cli.workflow.usage import (
@@ -155,6 +156,10 @@ _CLOSING: set[asyncio.Future] = set()
 #: How long a release waits for the sub-agent records still being written, in
 #: seconds: a store that hangs holds the rest of the release no longer.
 RECORDS_RELEASE_WAIT = 10.0
+
+#: How long a release waits for the background runs it interrupts, in seconds:
+#: one still going is logged and its task cancelled again.
+BACKGROUND_RELEASE_WAIT = 5.0
 
 
 class _UserRun:
@@ -725,8 +730,58 @@ class BaseWorkflowManager(ABC):
                 stored=self._stored_instances,
                 open_calls=getattr(self, "_open_calls", None),
                 tool_names=self._agent_tool_names,
+                background_context=self._background_context,
+                background_ended=self._background_ended,
             )
         return delegations
+
+    def _background_ended(self, conversation: SessionRef | None, delegated: Delegated) -> None:
+        """Take what a background run left as it ended: its mark on the conversation.
+
+        Its call's result carried nothing back (that was its start), so the
+        outside-content mark its end state holds, which no gate saw, is
+        marked here as ``_user_ran`` does; the next turn that writes (a
+        notice, ``tell_root``) writes it into the conversation's state.
+        """
+        if conversation is not None:
+            self._mark_outside(conversation, delegated)
+
+    def _mark_outside(self, conversation: SessionRef, delegated: Delegated) -> None:
+        """Mark ``conversation`` with each tool name a run's end state carries.
+
+        The one rule for what counts as an outside-content mark in a run's
+        final state: a non-empty text value (a user's run, a background run).
+        """
+        for value in delegated.state.values():
+            if isinstance(value, str) and value:
+                self._outside_marks.mark(conversation, value)
+
+    def _background_context(self) -> None:
+        """Set in the context a background run's owner task runs in what the manager gives it.
+
+        The turn's settings and services (read from the manager as the run
+        starts), and no input callback: the callback is per manager and per
+        context, and the run's context is a copy of the root's tool call's,
+        where a turn's callback may be set. With none, a question raises
+        ``UserInputUnavailable`` and a permission prompt is denied, as after
+        a turn. Must not raise.
+        """
+        from agentic_cli.config import set_context_settings
+
+        set_context_settings(self._settings)
+        set_service_registry(self._services)
+        self._user_input_callback.set(None)
+
+    def _background_instances(self, conversation: SessionRef) -> frozenset[str]:
+        """The instances working in ``conversation``'s background trees: their calls are kept.
+
+        A turn's end spares them (``OpenCalls.clear`` and ``failed``'s
+        ``spare``): their runs go on after it.
+        """
+        delegations = self.__dict__.get("_delegations_made")
+        if delegations is None:
+            return frozenset()
+        return frozenset(run_instance(run) for run in delegations.background_tree(conversation))
 
     async def _stored_instances(self, conversation: SessionRef) -> Mapping[str, int]:
         """How many instances of each agent type ``conversation``'s store keeps (a backend hook).
@@ -1213,9 +1268,7 @@ class BaseWorkflowManager(ABC):
         once, as the run ends, in the tool-output folder under the
         instance's name.
         """
-        for value in delegated.state.values():
-            if isinstance(value, str) and value:
-                self._outside_marks.mark(ref, value)
+        self._mark_outside(ref, delegated)
         self._instance_results[(ref, instance)] = self._capped(instance, dict(delegated.result))
 
     def _capped(self, instance: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -2085,13 +2138,16 @@ class BaseWorkflowManager(ABC):
 
         Only a root that can continue them does (it has ``message_agent``: it
         can have sub-agents, its own or types started at run time, and the
-        policy's ``follow_ups``); without the tool it could do nothing with an
-        open instance.
+        policy's ``follow_ups`` or a run it starts may work in the background);
+        without the tool it could do nothing with an open instance.
         """
         config = next((c for c in self._agent_configs if c.name == root), None)
         return (
             config is not None
-            and self.subagent_policy.follow_ups
+            and (
+                self.subagent_policy.follow_ups
+                or self._delegations.background_possible(root)
+            )
             and can_have_children(config, self._agent_configs, self.subagent_policy, root=True)
         )
 
@@ -2473,7 +2529,9 @@ class BaseWorkflowManager(ABC):
 
         Takes this manager's lifecycle lock and then its turn lock (so it
         waits for a running turn), then the borrower's lifecycle lock (so no
-        initialization of it runs meanwhile). The borrower owns them from
+        initialization of it runs meanwhile), and ends this manager's
+        background sub-agent runs ``interrupted``, as its release does, before
+        anything moves. The borrower owns them from
         here on and closes them when it releases; this manager's release
         drops them unclosed. What each holds of its owner moves to the
         borrower (``ServiceSpec.rebind``): the permission engine asks through
@@ -2525,6 +2583,21 @@ class BaseWorkflowManager(ABC):
                             f"{type(self).__name__} released {', '.join(lost)} while "
                             "they were lent: they are closed."
                         )
+                    # Its background runs end first, as a release ends them: they
+                    # are this manager's, and the engine is about to ask through
+                    # the borrower, which knows nothing of their conversations.
+                    delegations = self.__dict__.get("_delegations_made")
+                    if delegations is not None:
+                        # Shielded as the release's wait is: a cancel here raises
+                        # at once and nothing moved (the switch is abandoned),
+                        # while the interrupt finishes in its own task, so a run
+                        # that outlives the wait is still cancelled again.
+                        interrupting = asyncio.ensure_future(
+                            delegations.interrupt_background(wait=BACKGROUND_RELEASE_WAIT)
+                        )
+                        _CLOSING.add(interrupting)
+                        interrupting.add_done_callback(_CLOSING.discard)
+                        await asyncio.shield(interrupting)
                     self._service_set.give(moving)
                     borrower._service_set.adopt(moving)
                     rebind_services(moving, self, borrower)
@@ -3119,8 +3192,9 @@ class BaseWorkflowManager(ABC):
         The conversation's sub-agent records are loaded first, once
         (``load_agents``). As the block ends, however it ends, the sub-agent
         runs it left open are recorded interrupted (``agent_runs``), with
-        what they used, and the turn waits until the records are written to
-        the store; each turn is counted in its conversation's usage ledger
+        what they used (the background trees work on: their own task ends
+        them), and the turn waits until the records are written to the
+        store; each turn is counted in its conversation's usage ledger
         (``usage_of``).
 
         Yields:
@@ -3143,7 +3217,12 @@ class BaseWorkflowManager(ABC):
                 finally:
                     # A sub-agent run the turn leaves open (a cancel, a
                     # failure) ends with it: no event can say so any more.
-                    for stopped in self.agent_runs.interrupt_open(ref, usage=ledger.run_usage):
+                    # A background run goes on: its own task ends it.
+                    delegations = self.__dict__.get("_delegations_made")
+                    spare = delegations.background_tree(ref) if delegations is not None else ()
+                    for stopped in self.agent_runs.interrupt_open(
+                        ref, usage=ledger.run_usage, spare=spare
+                    ):
                         # An instance left closed (a one-shot type) never runs
                         # again to answer its calls: free them.
                         known = self.agent_runs.instance(ref, stopped.instance)
@@ -3163,11 +3242,14 @@ class BaseWorkflowManager(ABC):
         it, and a backend takes part through two hooks rather than an
         override. In order:
 
-        0. A release that detaches the store first waits for the sub-agent
+        0. The background sub-agent runs end ``interrupted`` first, while
+           what they run on is attached, up to ``BACKGROUND_RELEASE_WAIT``:
+           no one stopped them, and their ends are written with the records.
+           Then a release that detaches the store waits for the sub-agent
            records still being written, up to ``RECORDS_RELEASE_WAIT``, and
            abandons what the store does not answer (``RecordsWriter``). A
-           cancel in that wait detaches and starts the closers all the same,
-           then raises at once, the closers finishing in their task.
+           cancel in either wait detaches and starts the closers all the
+           same, then raises at once, the closers finishing in their task.
         1. The base's state, at once: ``is_initialized`` False, the context
            budgets and the memory index snapshots dropped, the catalog
            detached.
@@ -3235,17 +3317,37 @@ class BaseWorkflowManager(ABC):
         # A cancel here stops only the wait: the writes still running are
         # abandoned and the release goes on, then re-raises it.
         cancelled: asyncio.CancelledError | None = None
-        writer = self.__dict__.get("_records_writer")
-        if writer is not None and not keep_store:
-            flushing = asyncio.ensure_future(
-                writer.flush_all(timeout=RECORDS_RELEASE_WAIT)
+        # The background runs end first (``interrupted``: no one stopped
+        # them, and they can be continued), so their ends are in the records
+        # the flush below writes.
+        delegations = self.__dict__.get("_delegations_made")
+        if delegations is not None:
+            interrupting = asyncio.ensure_future(
+                delegations.interrupt_background(wait=BACKGROUND_RELEASE_WAIT)
             )
             try:
-                await asyncio.shield(flushing)
+                interrupted = await asyncio.shield(interrupting)
             except asyncio.CancelledError as error:
                 cancelled = error
-                flushing.cancel()
+            else:
+                if interrupted:
+                    logger.info(
+                        "background_runs_interrupted", runs=[ref.run for ref in interrupted]
+                    )
+        writer = self.__dict__.get("_records_writer")
+        if writer is not None and not keep_store:
+            if cancelled is not None:
                 writer.abandon()
+            else:
+                flushing = asyncio.ensure_future(
+                    writer.flush_all(timeout=RECORDS_RELEASE_WAIT)
+                )
+                try:
+                    await asyncio.shield(flushing)
+                except asyncio.CancelledError as error:
+                    cancelled = error
+                    flushing.cancel()
+                    writer.abandon()
 
         self._initialized = False
         self._budgets = {}

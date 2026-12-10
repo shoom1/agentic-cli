@@ -7,7 +7,8 @@ sub-agents with none. An agent with sub-agents, its own or types it may start
 at run time (``spawn.can_have_children``), gets the framework's ``task`` tool
 (``task_tool.build_task_tool``) among its tools (the root's offer fixed when
 it is built, a sub-agent's rewritten for each model call by
-``RunControlMiddleware``; with ``SubAgentPolicy.follow_ups``, also the
+``RunControlMiddleware``; with ``SubAgentPolicy.follow_ups`` (or, for the
+root, when a run it starts may work in the background), also the
 parent's other tools, ``task_tool.build_follow_up_tools``): a call hands the
 brief to the manager's ``Delegations``, which runs the sub-agent's graph apart
 from the caller's stream (``DeepAgentsWorkflowManager._run_agent``) and
@@ -353,7 +354,9 @@ def build_agent(
     delegates = delegations is not None and can_have_children(
         config, configs, delegations().policy, root=root
     )
-    follows = delegates and delegations is not None and delegations().policy.follow_ups
+    follows = delegates and delegations is not None and (
+        delegations().policy.follow_ups or delegations().background_possible(name, root=root)
+    )
     own = _own_tools(config, tools, delegates=delegates, follows=follows)
     if delegates and delegations is not None:
         own = [*own, build_task_tool(name, delegations, root=root, warn=warn)]
@@ -385,7 +388,7 @@ def _own_tools(
     A model is offered one tool per name, so a delegating agent's own tool
     named ``task`` would take its delegation tool's place, or lose it; so
     would one named like a tool of the parent's that ``follows`` (the policy's
-    ``follow_ups``) gives it.
+    ``follow_ups``, or a root that may start a background run) gives it.
     """
     if delegates and any(tool.name == TASK_TOOL for tool in tools):
         raise AgentGraphError(

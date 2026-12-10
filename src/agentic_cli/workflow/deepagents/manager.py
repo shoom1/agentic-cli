@@ -907,7 +907,7 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
             logger.debug("deepagents_turn_failed", exc_info=error)
             # The failed step's writes are gone: its calls that returned keep
             # their results for the next run, which answers the others.
-            self._open_calls.failed(ref)
+            self._open_calls.failed(ref, spare=self._background_instances(ref))
             event = self._apply_event_hook(processor.turn_failed(error))
             if event is not None:
                 yield event
@@ -915,7 +915,7 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
         finally:
             await asyncio.shield(self._recording(ref, after=started))
         # Every call of the turn has its result in the checkpoint now.
-        self._open_calls.clear(ref)
+        self._open_calls.clear(ref, spare=self._background_instances(ref))
         logger.info("message_processed", event_count=count)
 
     async def _run_agent(self, run: AgentRun) -> RunAnswer:

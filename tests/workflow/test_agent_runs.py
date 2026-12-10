@@ -403,6 +403,32 @@ class TestInterruptOpen:
         assert [r.usage for r in runs.records(ONE)] == [{"m": {"input": 50, "output": 5}}, {}]
 
 
+class TestInterruptOpenSpares:
+    """``spare``: the runs a turn's end leaves working (a background tree)."""
+
+    def test_a_spared_run_keeps_working_and_its_instance_running(self):
+        runs = AgentRuns()
+        working = started(runs, ONE, "c1", "researcher")
+        ended = started(runs, ONE, "c2", "writer")
+
+        assert runs.interrupt_open(ONE, spare={working.run}) == [ended]
+        assert [(r.ref, r.status) for r in runs.records(ONE)] == [
+            (working, RUN_RUNNING), (ended, RUN_INTERRUPTED),
+        ]
+        assert [(i.instance, i.status) for i in runs.instances(ONE)] == [
+            ("researcher-1", INSTANCE_RUNNING), ("writer-1", INSTANCE_IDLE),
+        ]
+
+    def test_all_spared_is_no_change(self):
+        changed: list[SessionRef | None] = []
+        runs = AgentRuns(on_change=changed.append)
+        working = started(runs, ONE, "c1", "researcher")
+        changed.clear()
+
+        assert runs.interrupt_open(ONE, spare=frozenset({working.run})) == []
+        assert changed == []
+
+
 class TestForget:
     def test_a_forgotten_conversation_starts_again(self):
         runs = AgentRuns()

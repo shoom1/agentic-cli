@@ -36,8 +36,9 @@ logger = Loggers.workflow()
 BRIEF_FIELDS = ("objective", "deliverable", "constraints", "known", "done_when")
 
 #: ``task``'s arguments, in the order its schema lists them (``model`` only for
-#: types with model choices).
-_ARGUMENTS = ("agent_type", "title", *BRIEF_FIELDS, "tools", "model")
+#: types with model choices, ``background`` only for the root's when the policy
+#: offers the choice).
+_ARGUMENTS = ("agent_type", "title", *BRIEF_FIELDS, "tools", "model", "background")
 
 #: What ``task``'s schema tells the model of ``tools``.
 TOOLS_DESCRIPTION = (
@@ -50,6 +51,19 @@ MODEL_DESCRIPTION = (
     "Optional: one of the agent's model choices (named with it below) to run this "
     "task on; leave it out for its own model."
 )
+
+#: What ``task``'s schema tells the root of ``background``, when the policy offers it.
+BACKGROUND_DESCRIPTION = (
+    "Optional: true to run this task in the background (task returns at once and the "
+    "result comes later, as a notice), false to wait for it; leave it out for the agent's "
+    "own default."
+)
+
+#: The note a type's line ends with when it runs in the background for the caller.
+BACKGROUND_NOTE = "runs in the background: its result comes later, as a notice"
+
+#: What a call is told whose ``background`` is neither true nor false.
+BACKGROUND_ERROR = "task's background must be true or false."
 
 #: What a call is told whose ``tools`` are not some of the type's own.
 TOOLS_ERROR = "The tools for '{agent_type}' must be some of its own: {names}."
@@ -239,14 +253,20 @@ def task_message(brief: Brief, *, inherit: bool = False) -> str:
 
 
 def read_brief(
-    arguments: Mapping[str, Any], types: Mapping[str, AgentConfig]
+    arguments: Mapping[str, Any],
+    types: Mapping[str, AgentConfig],
+    *,
+    background: bool = False,
 ) -> tuple[AgentConfig, Brief]:
     """The agent type and the brief of a ``task`` call.
 
     ``types`` are the agents the caller may start, by name (never empty: an
     agent without any has no ``task``). Each text is stripped, and an empty
     one counts as missing. The title and the objective are always needed;
-    the type's ``brief_required`` may ask for more.
+    the type's ``brief_required`` may ask for more. ``background`` says
+    whether ``task`` offers the ``background`` argument (the root's, with the
+    policy's per-call choice): elsewhere it is an argument ``task`` does not
+    have, and where offered it is true, false or null.
 
     Raises:
         BriefError: ``agent_type`` is missing or not one of ``types``, an
@@ -265,8 +285,11 @@ def read_brief(
             f"Unknown agent_type '{agent_type}': the agents you can delegate to are {names}."
         )
     for name in arguments:
-        if name not in _ARGUMENTS:
+        if name not in _ARGUMENTS or (name == "background" and not background):
             raise BriefError(f"task has no argument '{name}'.")
+    wanted = arguments.get("background")
+    if wanted is not None and not isinstance(wanted, bool):
+        raise BriefError(BACKGROUND_ERROR)
 
     texts: dict[str, str] = {}
     for name in ("title", *BRIEF_FIELDS):
@@ -334,7 +357,12 @@ def read_choices(
     return tools, model
 
 
-def task_parameters(types: Mapping[str, AgentConfig]) -> dict[str, Any]:
+def task_parameters(
+    types: Mapping[str, AgentConfig],
+    *,
+    background: Collection[str] = (),
+    per_call: bool = False,
+) -> dict[str, Any]:
     """``task``'s arguments, as a JSON schema object: both backends build its schema from this.
 
     ``agent_type`` is one of ``types`` (the agents the caller may start), each
@@ -343,8 +371,13 @@ def task_parameters(types: Mapping[str, AgentConfig]) -> dict[str, Any]:
     type needs of the brief is said in its line, and ``read_brief`` checks it.
     Then ``tools``, which every call may give, and ``model``, only when a type
     in ``types`` has model choices (``read_choices`` checks both).
+    ``background`` names the types that run in the background for the caller
+    (each says so in its line) and ``per_call`` adds the ``background``
+    argument, the root's choice for one call.
     """
-    lines = "\n".join(_type_line(name, config) for name, config in types.items())
+    lines = "\n".join(
+        _type_line(name, config, background=name in background) for name, config in types.items()
+    )
     properties: dict[str, Any] = {
         "agent_type": {
             "type": "string",
@@ -361,6 +394,8 @@ def task_parameters(types: Mapping[str, AgentConfig]) -> dict[str, Any]:
     }
     if any(config.model_choices for config in types.values()):
         properties["model"] = {"type": "string", "description": MODEL_DESCRIPTION}
+    if per_call:
+        properties["background"] = {"type": "boolean", "description": BACKGROUND_DESCRIPTION}
     return {
         "type": "object",
         "properties": properties,
@@ -374,6 +409,8 @@ def task_description(
     *,
     depth_sentence: bool = False,
     warn: bool = True,
+    background: Collection[str] = (),
+    per_call: bool = False,
 ) -> str:
     """``task``'s description, as the model reads it.
 
@@ -383,15 +420,24 @@ def task_description(
     limits in force (``limit_sentences``), and each of ``types`` with its
     description. A type without a description is offered as "The <name>
     agent.", with one warning logged for it (none when ``warn`` is False).
-    ``depth_sentence`` ends the limits with ``DEPTH_SENTENCE``.
+    ``depth_sentence`` ends the limits with ``DEPTH_SENTENCE``. When a
+    background run is possible for the caller (``per_call``, or some of
+    ``background``, the types that run in the background for it) the limits
+    also say how many work in the background at once, and those types say so
+    in their lines.
     """
     paragraphs = [_DELEGATION, _WHAT_IT_SEES]
     limits = limit_sentences(policy)
+    if per_call or background:
+        limits = [*limits, background_limit_sentence(policy)]
     if depth_sentence:
         limits = [*limits, DEPTH_SENTENCE]
     if limits:
         paragraphs.append(" ".join(limits))
-    lines = "\n".join(_type_line(name, config, warn=warn) for name, config in types.items())
+    lines = "\n".join(
+        _type_line(name, config, warn=warn, background=name in background)
+        for name, config in types.items()
+    )
     paragraphs.append(f"The agents you can hand a task to:\n{lines}")
     return "\n\n".join(paragraphs)
 
@@ -411,17 +457,21 @@ def task_offer(
     *,
     depth_sentence: bool = False,
     warn: bool = False,
+    background: Collection[str] = (),
+    per_call: bool = False,
 ) -> TaskOffer:
     """The offer for ``types``: schema and description made together from the same types.
 
     ``warn`` logs a type without a description once; an offer made for each
-    run leaves it off.
+    run leaves it off. ``background`` and ``per_call`` are what
+    ``task_parameters`` and ``task_description`` take.
     """
     return TaskOffer(
         types=dict(types),
-        parameters=task_parameters(types),
+        parameters=task_parameters(types, background=background, per_call=per_call),
         description=task_description(
-            types, policy, depth_sentence=depth_sentence, warn=warn
+            types, policy, depth_sentence=depth_sentence, warn=warn,
+            background=background, per_call=per_call,
         ),
     )
 
@@ -460,12 +510,27 @@ def limit_sentences(policy: SubAgentPolicy) -> list[str]:
     ]
 
 
-def _type_line(name: str, config: AgentConfig, *, warn: bool = False) -> str:
+def background_limit_sentence(policy: SubAgentPolicy) -> str:
+    """The sentence of ``task``'s description that states how many runs work in the background.
+
+    Said, after the other limits, when a run the caller starts may work in
+    the background (``max_background``: more start when one finishes).
+    """
+    return (
+        f"At most {policy.max_background} sub-agents work in the background at once; "
+        "more start when one finishes."
+    )
+
+
+def _type_line(
+    name: str, config: AgentConfig, *, warn: bool = False, background: bool = False
+) -> str:
     """How ``task`` offers ``config``: ``- <name> (<notes>): <description>``.
 
     The notes say that an inheriting type sees the caller's conversation and
     which brief fields the type needs beyond the title and the objective, and
-    names its model choices, last. A type without a description is "The <name>
+    names its model choices, then, when ``background``, that it runs in the
+    background for the caller. A type without a description is "The <name>
     agent.", logged when ``warn``.
     """
     description = config.description.strip()
@@ -481,5 +546,7 @@ def _type_line(name: str, config: AgentConfig, *, warn: bool = False) -> str:
         notes.append(f"its brief also needs: {', '.join(more)}")
     if config.model_choices:
         notes.append(f"model choices: {', '.join(config.model_choices)}")
+    if background:
+        notes.append(BACKGROUND_NOTE)
     head = f"- {name} ({'; '.join(notes)})" if notes else f"- {name}"
     return f"{head}: {description}"

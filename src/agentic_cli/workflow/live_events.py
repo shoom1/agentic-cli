@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from typing import Any, TypeVar
 
 from agentic_cli.logging import Loggers
@@ -105,6 +105,15 @@ def reporting(live: LiveEvents) -> Iterator[LiveEvents]:
         yield live
     finally:
         _reporter.reset(token)
+
+
+def set_reporter(live: LiveEvents | None) -> Token:
+    """Make ``live`` the reporter of the current context; the token restores the last.
+
+    For a context made to be handed to a task (a background run's), where no
+    block can hold ``reporting`` open.
+    """
+    return _reporter.set(live)
 
 
 def report(event: WorkflowEvent) -> bool:

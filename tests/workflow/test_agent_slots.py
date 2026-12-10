@@ -80,6 +80,31 @@ class TestAcquireAndRelease:
             other.release(slot)
 
 
+class TestTakingAFreeSlotNow:
+    """``try_acquire``: a free slot without waiting, or None; what a start that
+    must answer at once (a background start) takes."""
+
+    def test_a_free_slot_or_none(self):
+        pool = SlotPool(1)
+        slot = pool.try_acquire()
+        assert isinstance(slot, Slot) and pool.free == 0
+        assert pool.try_acquire() is None
+        pool.release(slot)
+        assert pool.free == 1
+
+    async def test_it_takes_no_slot_a_waiter_waits_for(self):
+        pool = SlotPool(1)
+        held = await pool.acquire()
+        served: list[str] = []
+        waiting = waiter(pool, "first", served)
+        await until(lambda: pool.waiting == 1)
+
+        pool.release(held)  # handed to the waiter, not freed
+        assert pool.try_acquire() is None
+        pool.release(await waiting)
+        assert (served, pool.free) == (["first"], 1)
+
+
 class TestCancellation:
     async def test_a_cancelled_waiter_leaves_the_heap_and_the_next_is_served(self):
         pool = SlotPool(1)

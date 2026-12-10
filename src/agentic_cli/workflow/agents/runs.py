@@ -36,7 +36,7 @@ process that ran it is gone.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
@@ -64,6 +64,11 @@ RUN_INTERRUPTED = "interrupted"
 RUN_END_STATUSES = frozenset(
     {RUN_COMPLETED, RUN_FAILED, RUN_REFUSED, RUN_CANCELLED, RUN_INTERRUPTED}
 )
+
+#: How a run runs: its caller waits for it, or its caller went on and a task
+#: of its own runs it.
+BLOCKING = "blocking"
+BACKGROUND = "background"
 
 #: An instance's statuses. It is ``running`` while a run of it works, ``idle``
 #: between runs, ``stopped`` once the user stopped its run (only the user
@@ -159,7 +164,8 @@ class RunRecord:
         brief: Its brief's filled fields, the title first.
         started_by: Who started it: ``agent:<instance>`` (``agent:root``
             for the root).
-        mode: How it runs: ``blocking`` (its parent waits for it).
+        mode: How it runs: ``blocking`` (its parent waits for it) or
+            ``background`` (its parent went on; its notice tells the root).
         cancelled_by: Who cancelled it, for a cancelled run.
         plan: Its own last plan (``""`` for none).
         tasks: Its own last task list (the state tools' list of dicts).
@@ -179,7 +185,7 @@ class RunRecord:
     usage: dict[str, dict[str, int]] = field(default_factory=dict)
     brief: dict[str, str] = field(default_factory=dict)
     started_by: str | None = None
-    mode: str = "blocking"
+    mode: str = BLOCKING
     cancelled_by: str | None = None
     plan: str = ""
     tasks: list[dict[str, Any]] = field(default_factory=list)
@@ -413,7 +419,7 @@ class AgentRuns:
                 started=event.timestamp,
                 brief=dict(metadata.get("brief") or {}),
                 started_by=metadata.get("started_by"),
-                mode=metadata.get("mode") or "blocking",
+                mode=metadata.get("mode") or BLOCKING,
                 input=metadata.get("input") or "",
             )
             instance = self._instance_of(conversation, ref, metadata)
@@ -482,6 +488,7 @@ class AgentRuns:
         conversation: SessionRef | None,
         *,
         usage: Callable[[str], dict[str, dict[str, int]]] | None = None,
+        spare: Collection[str] = frozenset(),
     ) -> list[RunRef]:
         """End ``conversation``'s runs still open as interrupted; the runs ended.
 
@@ -489,12 +496,13 @@ class AgentRuns:
         can tell its consumer any more. ``usage`` gives each run's tokens by
         model, as an end event carries them (the conversation's ledger's
         ``run_usage``). Their instances are left ``idle``, or ``closed`` for
-        a type that is not continuable.
+        a type that is not continuable. ``spare`` names runs left working:
+        the turn's end passes the background trees, whose own task ends them.
         """
         now = datetime.now()
         ended: list[RunRef] = []
         for record in self._records.get(conversation, {}).values():
-            if record.status not in RUN_END_STATUSES:
+            if record.status not in RUN_END_STATUSES and (record.ref.run or "") not in spare:
                 record.status = RUN_INTERRUPTED
                 record.ended = now
                 self._number_end(conversation, record.ref.run or "")

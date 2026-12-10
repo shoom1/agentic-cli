@@ -11,6 +11,8 @@ at once.
 
 from agentic_cli.workflow.agents.policy import DEFAULT_LIMITS, AgentLimits, SubAgentPolicy
 from agentic_cli.workflow.agents.runs import (
+    BACKGROUND,
+    BLOCKING,
     INSTANCE_CLOSED,
     INSTANCE_IDLE,
     INSTANCE_RUNNING,
@@ -39,6 +41,8 @@ from agentic_cli.workflow.agents.runs import (
 )
 
 __all__ = [
+    "BACKGROUND",
+    "BLOCKING",
     "AgentLimits",
     "AgentRuns",
     "DEFAULT_LIMITS",
