@@ -10,6 +10,7 @@ no slot lost or counted twice. Driven here with plain asyncio tasks.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 
 import pytest
@@ -398,6 +399,175 @@ class TestLending:
         assert (said, slot.held, pool.free) == ([], True, 0)
 
 
+def gives_up(deadlines: list[asyncio.Timeout]) -> None:
+    """Fire the timeout a task put around its wait (``deadlines[0]``): as an app's
+    tool's ``asyncio.wait_for`` fires, at a moment the test chooses."""
+    deadlines[0].reschedule(asyncio.get_running_loop().time())
+
+
+class TestACancelItsTaskGoesOnFrom:
+    """A cancel that ends a lend but not its run: an app's tool puts a timeout
+    around a question and goes on when it fires. The slot is taken back once
+    the task has gone through the cancel and works on (a free one at once,
+    else at ``RETURNING``, ahead of the runs that have not started, the task
+    working on meanwhile); a task the cancel ends takes nothing back. Before,
+    no cancel took the slot back, and the run worked on without one."""
+
+    async def test_a_timeout_around_the_block_takes_the_slot_back_as_the_task_goes_on(self):
+        pool = SlotPool(1)
+        slot = await pool.acquire()
+
+        async def asks() -> tuple[bool, int]:
+            try:
+                async with asyncio.timeout(0.01):
+                    async with pool.lent(slot):
+                        await asyncio.Event().wait()  # the user does not answer
+            except TimeoutError:
+                pass
+            await asyncio.sleep(0)  # the task goes on
+            return slot.held, pool.free
+
+        assert await asyncio.wait_for(asyncio.create_task(asks()), 1) == (True, 0)
+        pool.release(slot)
+        assert (pool.free, pool.waiting) == (1, 0)
+
+    async def test_with_no_slot_free_it_waits_ahead_of_new_runs_while_the_task_works_on(self):
+        pool = SlotPool(1)
+        slot = await pool.acquire()
+        deadlines: list[asyncio.Timeout] = []
+        working = asyncio.Event()
+        served: list[str] = []
+
+        async def asks() -> None:
+            try:
+                async with asyncio.timeout(None) as deadline:
+                    deadlines.append(deadline)
+                    async with pool.lent(slot):
+                        await asyncio.Event().wait()
+            except TimeoutError:
+                working.set()  # it works on, waiting for no slot
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(asks())
+        try:
+            await until(lambda: slot.lent)
+            other = await pool.acquire()  # works in the lent slot
+            new = waiter(pool, "new", served)
+            await until(lambda: pool.waiting == 1)
+            gives_up(deadlines)
+            await asyncio.wait_for(working.wait(), 1)
+            await until(lambda: pool.waiting == 2)  # its take-back, ahead of "new"
+            assert slot.lent
+
+            pool.release(other)
+            await until(lambda: slot.held)
+            assert (served, pool.waiting) == ([], 1)
+            pool.release(slot)
+            pool.release(await new)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        assert (served, pool.free, pool.waiting) == (["new"], 1, 0)
+
+    async def test_a_timeout_that_fires_while_the_slot_waits_to_come_back_takes_it_back_too(self):
+        """The user answered and the run waits for its slot (another run works
+        in it) when the tool's timeout fires: the run goes on, and holds the
+        slot once the other run gives it back."""
+        pool = SlotPool(1)
+        slot = await pool.acquire()
+        deadlines: list[asyncio.Timeout] = []
+        answered = asyncio.Event()
+
+        async def asks() -> None:
+            try:
+                async with asyncio.timeout(None) as deadline:
+                    deadlines.append(deadline)
+                    async with pool.lent(slot):
+                        await answered.wait()
+            except TimeoutError:
+                pass
+            await asyncio.Event().wait()  # it works on
+
+        task = asyncio.create_task(asks())
+        try:
+            await until(lambda: slot.lent)
+            other = await pool.acquire()  # works in the lent slot
+            answered.set()
+            await until(lambda: pool.waiting == 1)  # it waits for its slot back
+            gives_up(deadlines)
+            await asyncio.sleep(0.01)
+            assert (slot.lent, pool.waiting) == (True, 1)  # waiting for it again
+
+            pool.release(other)
+            await until(lambda: slot.held)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        assert (pool.free, pool.waiting) == (0, 0)
+        pool.release(slot)
+        assert pool.free == 1
+
+    async def test_a_timeout_whose_block_awaits_its_cleanup_takes_it_back_as_the_task_ends(self):
+        """The timeout withdraws its cancel only after the block's cleanup has
+        awaited: the slot is taken back as the task ends, a tool call's own
+        task on both backends."""
+        pool = SlotPool(1)
+        slot = await pool.acquire()
+
+        async def asks() -> None:
+            try:
+                async with asyncio.timeout(0.01):
+                    try:
+                        async with pool.lent(slot):
+                            await asyncio.Event().wait()
+                    finally:
+                        await asyncio.sleep(0.01)  # the cleanup
+            except TimeoutError:
+                pass
+
+        await asyncio.wait_for(asyncio.create_task(asks()), 1)
+        await asyncio.sleep(0)
+
+        assert (slot.held, pool.free) == (True, 0)
+
+    async def test_on_resume_says_the_task_goes_on_and_nothing_when_the_cancel_ends_it(self):
+        """Each task awaits its cleanup as the cancel goes through it: the one
+        the timeout's cancel leaves working is told as it ends; the one a
+        cancel stops (its run's) is not, and takes nothing back."""
+        pool = SlotPool(2)
+        going_on, stopped = await pool.acquire(), await pool.acquire()
+        said: list[str] = []
+
+        async def asks(slot: Slot, name: str, timeout: float | None) -> None:
+            try:
+                async with asyncio.timeout(timeout):
+                    try:
+                        async with pool.lent(slot, on_resume=lambda: said.append(name)):
+                            await asyncio.Event().wait()
+                    finally:
+                        await asyncio.sleep(0.01)  # the cleanup
+            except TimeoutError:
+                pass
+            await asyncio.sleep(0)
+
+        await asyncio.wait_for(asyncio.create_task(asks(going_on, "goes on", 0.01)), 1)
+        ended = asyncio.create_task(asks(stopped, "stopped", None))
+        await until(lambda: stopped.lent)
+        ended.cancel()  # its run is stopped
+        with pytest.raises(asyncio.CancelledError):
+            await ended
+        await asyncio.sleep(0.01)
+
+        assert said == ["goes on"]
+        assert (going_on.held, stopped.lent, pool.free) == (True, True, 1)
+        pool.release(stopped)  # its run's end
+        assert (stopped.lent, pool.free) == (False, 1)
+
+
 class TestHandBack:
     async def test_a_child_hands_its_slot_to_its_parent_waiting_on_it_alone(self):
         pool = SlotPool(1)
@@ -476,6 +646,11 @@ async def test_no_path_blocks_the_loop():
         queued = waiter(pool, "queued", served)
         async with pool.lent(holder):
             pool.release(await queued)
+        with contextlib.suppress(TimeoutError):  # a timeout its task goes on from
+            async with asyncio.timeout(0.01):
+                async with pool.lent(holder):
+                    await asyncio.Event().wait()
+        await until(lambda: holder.held)
         pool.release(holder)
 
     assert (pool.free, pool.waiting, served) == (1, 0, ["queued"])

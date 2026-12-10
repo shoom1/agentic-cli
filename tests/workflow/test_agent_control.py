@@ -10,11 +10,13 @@ and says what stopped it (``stop_cause``). Driven here with a plain asyncio task
 from __future__ import annotations
 
 import asyncio
+import functools
 
 import pytest
 
 from agentic_cli.workflow.agents.control import (
     KEPT_TOOLS,
+    LIMIT,
     PARENT_CAUSE,
     STEP_LIMIT_NOTE,
     TIME_LIMIT_CAUSE,
@@ -131,10 +133,14 @@ class TestCancel:
 
     async def test_a_task_its_turn_is_unwinding_is_not_cancelled_again(self):
         """A limit that fires while the turn's cancel (Ctrl+C) unwinds the run
-        adds no cancel of its own, which would cut the run's cleanup short:
-        the hook sees the turn's cancel alone."""
+        adds no cancel of its own, which would cut the run's cleanup short,
+        however long that cleanup waits: the hook sees the turn's cancel
+        alone."""
         made = control()
         seen: dict = {}
+        looks: list[int] = []
+        rearm = made._rearm
+        made._rearm = lambda: (looks.append(1), rearm())[1]
 
         async def run() -> None:
             try:
@@ -142,6 +148,8 @@ class TestCancel:
             except asyncio.CancelledError:
                 seen["own"] = made.own_cancel()
                 seen["cancelling"] = asyncio.current_task().cancelling()
+                await asyncio.sleep(0.2)  # its cleanup, longer than a look for the limit's
+                seen["cleaned up"] = True
                 raise
 
         task = asyncio.create_task(run())
@@ -153,11 +161,111 @@ class TestCancel:
 
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert seen == {"own": False, "cancelling": 1}
+        assert seen == {"own": False, "cancelling": 1, "cleaned up": True}
+        # It looks again every REARM_EVERY (50 ms), not on every loop step.
+        assert len(looks) <= 6
 
     def test_who_cancels_is_the_parent_the_user_or_a_limit(self):
         with pytest.raises(ValueError, match="parent, user or limit"):
             control().cancel(by="someone", error="why")
+
+
+def limit_in_the_timeouts_tick(made: RunControl) -> None:
+    """Fire ``made``'s time limit in the next tick: the one an ``asyncio.timeout(0)``
+    entered just before fires in, after the timeout's own cancel."""
+    asyncio.get_running_loop().call_soon(
+        functools.partial(made.cancel, by=LIMIT, error=TIME_LIMIT_ERROR)
+    )
+
+
+class TestALimitDuringABriefCancel:
+    """A cancel that comes while the run's task goes through another waits for
+    it: the turn's (Ctrl+C), which unwinds the run and which it never cuts
+    short (above), or a brief one of the run's own work (a timeout around a
+    call, which the timeout's exit withdraws), after which the run works on
+    and the cancel is made."""
+
+    async def test_it_cancels_the_run_once_the_timeout_has_withdrawn_its_own(self):
+        """The timeout fires, and the limit in the same tick, before the
+        run's task has taken the timeout's cancel. Before, the limit's
+        cancel was lost there, and the run worked on past its limit."""
+        made = control()
+        seen: dict = {}
+
+        async def run() -> str:
+            try:
+                try:
+                    async with asyncio.timeout(0):  # fires at the next tick
+                        limit_in_the_timeouts_tick(made)
+                        await asyncio.Event().wait()
+                except TimeoutError:
+                    seen["timed out"] = asyncio.current_task().cancelling()
+                await asyncio.Event().wait()  # the run works on
+            except asyncio.CancelledError:
+                seen["own"] = made.own_cancel()
+                if not seen["own"]:
+                    raise
+                return "what it had"
+            return "never"  # pragma: no cover
+
+        task = asyncio.create_task(run())
+        made.bind(task)
+
+        assert await asyncio.wait_for(task, 1) == "what it had"
+        assert seen == {"timed out": 0, "own": True}
+        assert made.cancelled == (LIMIT, TIME_LIMIT_ERROR)
+
+    async def test_it_waits_for_a_timeout_that_withdraws_its_cancel_after_a_cleanup(self):
+        """The timeout's block awaits its cleanup before it exits (a client it
+        closes): the run's task goes through the timeout's cancel for more
+        than a tick, and the limit's is made once it has."""
+        made = control()
+
+        async def run() -> str:
+            try:
+                try:
+                    async with asyncio.timeout(0):
+                        limit_in_the_timeouts_tick(made)
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            await asyncio.sleep(0.01)  # the cleanup
+                except TimeoutError:
+                    pass
+                await asyncio.Event().wait()  # the run works on
+            except asyncio.CancelledError:
+                if not made.own_cancel():
+                    raise
+                return "what it had"
+            return "never"  # pragma: no cover
+
+        task = asyncio.create_task(run())
+        made.bind(task)
+
+        assert await asyncio.wait_for(task, 1) == "what it had"
+        assert made.cancelled == (LIMIT, TIME_LIMIT_ERROR)
+
+    async def test_a_run_whose_work_ends_meanwhile_is_not_cancelled(self):
+        """The run's work ends (``finish``) as the timeout withdraws its
+        cancel: the limit's cancel is not made then, as no cancel is after
+        ``finish``, and the run reads back what it did."""
+        made = control()
+
+        async def run() -> str:
+            try:
+                async with asyncio.timeout(0):
+                    limit_in_the_timeouts_tick(made)
+                    await asyncio.Event().wait()
+            except TimeoutError:
+                made.finish()
+            await asyncio.sleep(0.1)  # reading back what it did, past a look for the limit's
+            return "its answer"
+
+        task = asyncio.create_task(run())
+        made.bind(task)
+
+        assert await asyncio.wait_for(task, 1) == "its answer"
+        assert made.cancelled == (LIMIT, TIME_LIMIT_ERROR)
 
 
 class TestItsOwnCancel:

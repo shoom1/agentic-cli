@@ -3676,6 +3676,32 @@ step; each entry says what to use instead.
 
 ### Fixed
 
+- **A limit or a stop that comes while a sub-agent run's own task goes
+  through a brief cancel still stops the run.** `RunControl.cancel` made no
+  cancel of a task already being cancelled, so as never to cut short the
+  turn's Ctrl+C unwinding the run; a brief cancel of the run's own work (an
+  `asyncio.timeout`, `asyncio.wait_for` or anyio cancel scope about to
+  withdraw its cancel) looked the same, and the cancel was lost: the run
+  worked on past its time limit, or its parent's or the user's stop, and
+  ended `cancelled` only at its own end. The cancel is now made once the
+  task works on with no cancel left, looked for after the step that took
+  the other, then every 50 ms
+  (`agentic_cli.workflow.agents.control.REARM_EVERY`); never while the turn
+  unwinds the run, nor once its work has ended (`finish`). A tool runs in a
+  task of its own on both backends, so a tool's own timeout never hid one.
+- **A sub-agent run whose tool gives up on a question takes its working
+  slot back.** A run lends its slot while it waits on the user; a tool that
+  put `asyncio.wait_for` or `asyncio.timeout` around `request_user_input`
+  and went on when it fired left its run working to its end without a slot
+  (another run could work in it: more than `max_active` at once, or
+  `max_background`) and saying `input_required`. The slot is now taken back
+  once the tool's task goes on from the cancel, at once when one is free,
+  else ahead of the runs that have not started (the run works on
+  meanwhile), and the run says `running` again; a cancel that stops the run
+  takes nothing back (`SlotPool.lent(on_resume=)`, provisional, is told
+  when it goes on). A question a tool runs in a task of its own that its
+  timeout cancels is taken for a stop: that run works on without its slot
+  until it ends or asks again.
 - **The embedding model's first download draws no progress bars over the
   prompt.** The knowledge base loads its model as it opens, and on a first
   run sentence-transformers downloads it (about 90 MB for the default
