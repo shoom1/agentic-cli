@@ -81,6 +81,7 @@ from agentic_cli.workflow.agents import (
     SubAgentPolicy,
 )
 from agentic_cli.workflow.agents.control import STEP_LIMIT_NOTE, RunControl
+from agentic_cli.workflow.base_manager import NO_BACKGROUND_APPROVER
 from agentic_cli.workflow.agents.delegate import (
     RUNS_PER_TURN_ERROR,
     Delegated,
@@ -9900,3 +9901,224 @@ class TestTheBackgroundNoticeAcrossARestart:
         assert second.records() == []
         assert second.manager.untold_background() == []
         assert await told(second) == []
+
+
+# -- a background run asks the user: its questions and permission prompts ------------------
+
+
+@register_tool(
+    capabilities=EXEMPT, description="Let a held call go until its run asks (a contract-test tool).",
+)
+async def contract_let_go_to_ask() -> dict:
+    """Let the held call go, and wait until a background run of the
+    conversation waits on the user: a request that comes while the calling
+    turn runs."""
+    HELD["go"].set()
+    workflow = get_service(WORKFLOW)
+    conversation = get_active_turn()
+    await until(lambda: any(
+        record.status == RUN_INPUT_REQUIRED for record in workflow.agent_runs.records(conversation)
+    ))
+    return {"success": True}
+
+
+class Approver:
+    """The app's part in a background run's request, as a test plays it
+    (``set_background_input``): ``ready`` waits until ``moment`` is set (the
+    user can be asked), ``ask`` answers each request with the next of
+    ``answers`` (the last one again once they run out); ``order`` is shared
+    with the turn's own answers."""
+
+    def __init__(self, *answers: str, order: list[str] | None = None) -> None:
+        self.moment = asyncio.Event()
+        self.answers = list(answers or (ALLOW_ONCE_CHOICE,))
+        self.waiting: list[UserInputRequest] = []
+        self.asked: list[UserInputRequest] = []
+        self.order = order if order is not None else []
+
+    async def ready(self, request: UserInputRequest) -> None:
+        self.waiting.append(request)
+        await self.moment.wait()
+
+    async def ask(self, request: UserInputRequest) -> str:
+        self.asked.append(request)
+        self.order.append("background")
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    def install(self, crew: Crew) -> "Approver":
+        crew.manager.set_background_input(self.ask, ready=self.ready)
+        return self
+
+
+def asking_background_team() -> list[AgentConfig]:
+    """A coordinator that writes files and can let a held call go, and a
+    researcher that runs in the background, writes files and asks the user."""
+    return [
+        agent("coordinator", sub_agents=("researcher",),
+              tools=(contract_let_go_to_ask, "write_file")),
+        agent("researcher", tools=("write_file", "ask_clarification", contract_hold),
+              background=True),
+    ]
+
+
+def run_statuses(crew: Crew, run: str) -> list[str]:
+    """The ``AGENT_RUN`` statuses the background run ``run`` reported (its own events)."""
+    events = crew.manager._delegations.run_events(crew.conversation, run)
+    assert events is not None
+    return [
+        event.metadata["status"] for event in events.history()
+        if event.type is EventType.AGENT_RUN and event.run is not None and event.run.run == run
+    ]
+
+
+class TestABackgroundRunAsksTheUser:
+    """A background run's question or permission prompt goes to the app's
+    background approver (``set_background_input``). It waits until the app
+    says the user can be asked (``ready``), the run ``input_required`` with
+    its slot lent, before the permission engine's lock, so a turn's own
+    prompts meanwhile are asked first; Esc (the prompt's default) denies that
+    one call and the run goes on. Without an approver it is denied at once,
+    as after a turn, and the run keeps its slot."""
+
+    async def test_a_permission_prompt_waits_for_its_moment_then_is_asked(
+        self, make_crew, project
+    ):
+        crew = make_crew(
+            asking_background_team(),
+            coordinator=[calls(delegate("researcher", "Write X.", "c1")), says("Started it.")],
+            researcher=[calls(use("write_file", "r1", path="x.txt", content="42")),
+                        says("Wrote X.")],
+        )
+        approver = Approver().install(crew)
+
+        with no_blocking_calls():
+            await asyncio.wait_for(crew.turn(), 10)
+            await until(lambda: approver.waiting)
+            assert [(r.ref.run, r.status) for r in crew.records()] == [
+                ("researcher-1#1", RUN_INPUT_REQUIRED),
+            ]
+            assert crew.background_slots().free == 4  # its slot lent while it waits
+            assert approver.asked == [] and not (project / "x.txt").exists()
+
+            approver.moment.set()
+            await until(lambda: not crew.background())
+
+        (request,) = approver.asked
+        assert approver.waiting == [request]  # waited for once, not again inside the lock
+        assert (request.tool_name, request.run.run) == ("write_file", "researcher-1#1")
+        assert request.prompt.startswith(
+            "researcher-1 (researcher, run 1) wants to use `write_file`:"
+        )
+        assert (project / "x.txt").read_text() == "42"
+        (record,) = crew.records()
+        assert (record.status, record.result) == (RUN_COMPLETED, "Wrote X.")
+        assert run_statuses(crew, "researcher-1#1") == [
+            RUN_STARTED, RUN_INPUT_REQUIRED, RUN_RUNNING, RUN_COMPLETED,
+        ]
+        assert (crew.background_slots().free, crew.background_slots().waiting) == (4, 0)
+
+    async def test_esc_denies_that_one_call_and_the_run_goes_on(self, make_crew, project):
+        crew = make_crew(
+            asking_background_team(),
+            coordinator=[calls(delegate("researcher", "Write X and Y.", "c1")),
+                         says("Started it.")],
+            researcher=[calls(use("write_file", "r1", path="x.txt", content="42")),
+                        calls(use("write_file", "r2", path="y.txt", content="7")),
+                        says("Wrote Y only.")],
+        )
+        approver = Approver(DENY_CHOICE, ALLOW_ONCE_CHOICE).install(crew)
+        approver.moment.set()
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        assert [request.run.run for request in approver.asked] == ["researcher-1#1"] * 2
+        assert not (project / "x.txt").exists()
+        assert (project / "y.txt").read_text() == "7"
+        assert "Permission denied: no rule + user denied" in crew.results_read("researcher", 1)["r1"]
+        (record,) = crew.records()
+        assert (record.status, record.result) == (RUN_COMPLETED, "Wrote Y only.")
+
+    async def test_a_question_waits_for_its_moment_then_is_answered(self, make_crew):
+        crew = make_crew(
+            asking_background_team(),
+            coordinator=[calls(delegate("researcher", "Pick one.", "c1")), says("Started it.")],
+            researcher=[calls(use("ask_clarification", "r1", question="Which dataset?")),
+                        says("Using iris.")],
+        )
+        approver = Approver("iris").install(crew)
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: approver.waiting)
+        assert [r.status for r in crew.records()] == [RUN_INPUT_REQUIRED]
+        approver.moment.set()
+        await until(lambda: not crew.background())
+
+        (question,) = approver.asked
+        assert (question.tool_name, question.prompt, question.run.run) == (
+            "ask_clarification", "Which dataset?", "researcher-1#1",
+        )
+        assert json.loads(crew.results_read("researcher")["r1"])["response"] == "iris"
+        assert crew.records()[0].result == "Using iris."
+
+    async def test_without_an_approver_it_is_denied_at_once_and_keeps_its_slot(
+        self, make_crew, project
+    ):
+        crew = make_crew(
+            asking_background_team(),
+            coordinator=[calls(delegate("researcher", "Write X.", "c1")), says("Started it.")],
+            researcher=[calls(use("write_file", "r1", path="x.txt", content="42")),
+                        calls(use("ask_clarification", "r2", question="Which?")),
+                        says("Could not.")],
+        )
+        approver = Approver().install(crew)
+        crew.manager.clear_background_input()
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        assert approver.waiting == approver.asked == []
+        assert not (project / "x.txt").exists()
+        read = crew.results_read("researcher")
+        assert "no rule + no interactive approver to ask" in crew.results_read("researcher", 1)["r1"]
+        assert NO_BACKGROUND_APPROVER in read["r2"]  # the question has no answer
+        assert run_statuses(crew, "researcher-1#1") == [RUN_STARTED, RUN_COMPLETED]
+
+    async def test_a_turns_own_prompt_meanwhile_is_asked_first(self, make_crew, project):
+        """The background run's prompt waits, outside the engine's lock, while
+        a turn runs; the turn's own prompt is asked and the turn ends (no
+        deadlock), then the background one is asked."""
+        order: list[str] = []
+        crew = make_crew(
+            asking_background_team(),
+            coordinator=[calls(delegate("researcher", "Write X.", "c1")), says("Started it."),
+                         calls(use("contract_let_go_to_ask", "c2")),
+                         calls(use("write_file", "c3", path="mine.txt", content="1")),
+                         says("Wrote mine.")],
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(use("write_file", "r2", path="x.txt", content="42")),
+                        says("Wrote X.")],
+        )
+        approver = Approver(order=order).install(crew)
+
+        async def the_turns(request: UserInputRequest) -> str:
+            order.append("turn")
+            return ALLOW_ONCE_CHOICE
+
+        crew.answer_with(the_turns)
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        with no_blocking_calls():
+            events = await asyncio.wait_for(crew.turn("Write yours."), 10)
+
+        assert texts_of(events) == ["Wrote mine."]
+        assert (project / "mine.txt").read_text() == "1"
+        assert order == ["turn"]
+        assert [r.status for r in crew.records()] == [RUN_INPUT_REQUIRED]
+        approver.moment.set()  # the turn has ended: the user can be asked
+        await until(lambda: not crew.background())
+
+        assert order == ["turn", "background"]
+        assert (project / "x.txt").read_text() == "42"
+        assert crew.records()[0].status == RUN_COMPLETED

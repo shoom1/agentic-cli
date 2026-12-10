@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import ipaddress
 from collections.abc import Callable, Collection, Mapping
 from enum import Enum
@@ -55,6 +56,7 @@ from agentic_cli.workflow.permissions.store import (
 if TYPE_CHECKING:
     from agentic_cli.config import BaseSettings
     from agentic_cli.workflow.base_manager import BaseWorkflowManager
+    from agentic_cli.workflow.events import UserInputRequest
 
 logger = Loggers.workflow()
 
@@ -587,6 +589,19 @@ class PermissionEngine:
         can_ask = getattr(self._workflow, "can_request_user_input", None)
         return can_ask is None or bool(can_ask())
 
+    async def _until_user_can_answer(self, request: "UserInputRequest") -> None:
+        """Wait until the workflow says ``request`` can be shown (a background run's).
+
+        ``BaseWorkflowManager.until_user_can_answer``; a workflow without it,
+        or one whose answer is not awaitable, asks at once.
+        """
+        until = getattr(self._workflow, "until_user_can_answer", None)
+        if until is None:
+            return
+        waited = until(request)
+        if inspect.isawaitable(waited):
+            await waited
+
     async def _ask_and_apply(
         self,
         tool_name: str,
@@ -609,29 +624,37 @@ class PermissionEngine:
         # its slot holding the lock would hold every other run's prompt, and
         # with them the slots their runs lent. A prompt no one can be shown
         # (no input callback for this turn) is denied at once: the run lends
-        # nothing for it, and keeps its slot.
-        waits = waiting_on_user() if self._can_ask() else contextlib.nullcontext()
-        async with waits, self._ask_lock:
-            # The run whose call is gated: both gates run inside it, so its
-            # prompt says which sub-agent asks.
-            request = build_request(
-                tool_name, resolved, args, home=self._ctx.home,
-                uncontained=uncontained, per_call=per_call, run=get_active_run(),
-            )
-            # Fail closed: a prompt nobody can answer is a denial the model can
-            # read, not an exception that aborts the turn. Cancellation is not
-            # an answer and propagates (it is not an Exception).
-            try:
-                response = await self._workflow.request_user_input(request)
-            except UserInputUnavailable:
-                logger.warning("permission_no_approver", tool=tool_name)
-                return CheckResult(False, "no rule + no interactive approver to ask")
-            except Exception as exc:
-                logger.warning(
-                    "permission_prompt_failed", tool=tool_name, error=repr(exc),
-                )
-                return CheckResult(False, f"no rule + approval prompt failed: {exc}")
-            scope = parse_response(response)
+        # nothing for it, and keeps its slot (no input callback for this turn,
+        # no approver for a background run). A prompt the workflow says must
+        # wait for its moment (a background run's, until the app can show it)
+        # waits before the lock: holding it, it would hold the running turn's
+        # own prompts too, and that turn could never end.
+        # The run whose call is gated: both gates run inside it, so its prompt
+        # says which sub-agent asks.
+        request = build_request(
+            tool_name, resolved, args, home=self._ctx.home,
+            uncontained=uncontained, per_call=per_call, run=get_active_run(),
+        )
+        can_ask = self._can_ask()
+        waits = waiting_on_user() if can_ask else contextlib.nullcontext()
+        async with waits:
+            if can_ask:
+                await self._until_user_can_answer(request)
+            async with self._ask_lock:
+                # Fail closed: a prompt nobody can answer is a denial the model
+                # can read, not an exception that aborts the turn. Cancellation
+                # is not an answer and propagates (it is not an Exception).
+                try:
+                    response = await self._workflow.request_user_input(request)
+                except UserInputUnavailable:
+                    logger.warning("permission_no_approver", tool=tool_name)
+                    return CheckResult(False, "no rule + no interactive approver to ask")
+                except Exception as exc:
+                    logger.warning(
+                        "permission_prompt_failed", tool=tool_name, error=repr(exc),
+                    )
+                    return CheckResult(False, f"no rule + approval prompt failed: {exc}")
+                scope = parse_response(response)
 
         if scope is AskScope.DENY:
             logger.info(

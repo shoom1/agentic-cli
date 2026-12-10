@@ -169,3 +169,64 @@ class TestASubAgentRunWaitingOnTheUser:
         manager.set_input_callback(AsyncMock(return_value="answer"))
 
         assert await manager.request_user_input(_request()) == "answer"
+
+
+class TestTheBackgroundApprover:
+    """A background run's request waits until the app says the user can be
+    asked (``set_background_input``'s ``ready``: ``until_user_can_answer``);
+    a turn's own never waits, nor anything without an approver."""
+
+    async def test_only_a_background_runs_request_waits_for_its_moment(self):
+        manager = _manager()
+        moment = asyncio.Event()
+        waited: list[str] = []
+
+        async def ready(request: UserInputRequest) -> None:
+            waited.append(request.request_id)
+            await moment.wait()
+
+        manager.set_background_input(AsyncMock(return_value="B"), ready=ready)
+        await asyncio.wait_for(manager.until_user_can_answer(_request()), 1)  # outside any turn
+        span = open_turn_scope()  # a turn's own
+        try:
+            await asyncio.wait_for(manager.until_user_can_answer(_request()), 1)
+        finally:
+            close_turn_scope(span)
+        assert waited == []
+
+        span = open_turn_scope(background=True)
+        try:
+            waiting = asyncio.create_task(manager.until_user_can_answer(_request()))
+            await asyncio.sleep(0)
+            assert (waiting.done(), waited) == (False, ["r"])
+            moment.set()
+            await asyncio.wait_for(waiting, 1)
+        finally:
+            close_turn_scope(span)
+
+    async def test_without_an_approver_nothing_waits(self):
+        manager = _manager()
+        span = open_turn_scope(background=True)
+        try:
+            await asyncio.wait_for(manager.until_user_can_answer(_request()), 1)
+            manager.set_background_input(AsyncMock(), ready=AsyncMock())
+            manager.clear_background_input()
+            await asyncio.wait_for(manager.until_user_can_answer(_request()), 1)
+        finally:
+            close_turn_scope(span)
+
+    async def test_a_background_run_can_ask_while_an_approver_is_set(self):
+        manager = _manager()
+        manager.set_input_callback(AsyncMock(return_value="answer"))
+        span = open_turn_scope(background=True)
+        try:
+            assert manager.can_request_user_input() is False
+            with pytest.raises(UserInputUnavailable, match="background"):
+                await manager.request_user_input(_request())
+            manager.set_background_input(AsyncMock(), ready=AsyncMock())
+            assert manager.can_request_user_input() is True
+            manager.clear_background_input()
+            assert manager.can_request_user_input() is False
+        finally:
+            close_turn_scope(span)
+        assert manager.can_request_user_input() is True  # a turn's own: as before

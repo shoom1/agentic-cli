@@ -109,6 +109,7 @@ from agentic_cli.workflow.sessions import (
     get_active_run,
     get_active_tool_call,
     get_active_turn,
+    in_background_run,
     open_turn_scope,
     reset_active_turn,
     set_active_turn,
@@ -163,6 +164,19 @@ RECORDS_RELEASE_WAIT = 10.0
 #: How long a release waits for the background runs it interrupts, in seconds:
 #: one still going is logged and its task cancelled again.
 BACKGROUND_RELEASE_WAIT = 5.0
+
+#: What a background run's request gets when the app set no background
+#: approver (``set_background_input``): the question has no answer, the
+#: permission prompt is denied.
+NO_BACKGROUND_APPROVER = (
+    "No one is there to answer a background sub-agent's request: "
+    "the app set no background approver."
+)
+
+#: The request ``until_user_can_answer`` last waited for in this context: the
+#: engine waits before its lock and ``request_user_input`` would wait again
+#: inside it, which is what waiting before the lock avoids.
+_WAITED: ContextVar["UserInputRequest | None"] = ContextVar("agentic_cli_waited", default=None)
 
 
 class _UserRun:
@@ -492,6 +506,12 @@ class BaseWorkflowManager(ABC):
     #: ``__init__`` (a test harness's ``__new__``) has the default policy.
     _subagent_policy: SubAgentPolicy = SubAgentPolicy()
 
+    #: The app's background approver (``set_background_input``): what asks the
+    #: user for a background run, and what says when the user can be asked.
+    #: Class defaults, so a manager made without ``__init__`` has none.
+    _background_ask: "Callable[[UserInputRequest], Awaitable[str]] | None" = None
+    _background_ready: "Callable[[UserInputRequest], Awaitable[None]] | None" = None
+
     def __init__(
         self,
         agent_configs: list[AgentConfig],
@@ -647,7 +667,9 @@ class BaseWorkflowManager(ABC):
 
         False when no input callback is set for this context, or the turn
         this context comes from has ended: ``request_user_input`` then raises
-        ``UserInputUnavailable`` at once. The permission engine asks this
+        ``UserInputUnavailable`` at once. In a background run (its own span, no
+        turn ends it) it is True only while the app's background approver is
+        set (``set_background_input``). The permission engine asks this
         before a sub-agent run lends its working slot for a prompt: a prompt
         no one can be shown is denied without waiting, and the run keeps its
         slot. A subclass that overrides ``request_user_input`` to ask
@@ -656,7 +678,65 @@ class BaseWorkflowManager(ABC):
         one can be shown, and a sub-agent run keeps its slot while it waits
         for the answer.
         """
-        return self._user_input_callback.get() is not None and not turn_has_ended()
+        if self._user_input_callback.get() is None or turn_has_ended():
+            return False
+        return not in_background_run() or self._background_ask is not None
+
+    def set_background_input(
+        self,
+        ask: Callable[[UserInputRequest], Awaitable[str]],
+        *,
+        ready: Callable[[UserInputRequest], Awaitable[None]],
+    ) -> None:
+        """Set the app's background approver: how a background run reaches the user (provisional).
+
+        A background run is not part of any turn: its question or permission
+        prompt goes to ``ask`` once ``ready`` returns. ``ready(request)``
+        waits until the user can be asked (the app decides: no turn running,
+        the input line empty, the turn ended) and a request waits there with
+        its run ``input_required``, its slot lent, before the permission
+        engine's lock (``until_user_can_answer``); ``ask(request)`` then asks
+        and returns the answer. A turn's own requests never wait and never
+        come here. The approver is read as each request comes, so one set
+        after a run started answers it, and a request already waiting for
+        ``ready`` waits on. One approver at a time: a later call replaces it.
+        """
+        self._background_ask = ask
+        self._background_ready = ready
+
+    def clear_background_input(self) -> None:
+        """Remove the background approver: a background run's requests are refused again.
+
+        Takes effect at the next request; one already waiting for ``ready``
+        waits on.
+        """
+        self._background_ask = None
+        self._background_ready = None
+
+    async def until_user_can_answer(self, request: UserInputRequest) -> None:
+        """Wait until the app can show ``request`` (a background run's), else return at once (provisional).
+
+        Awaits the background approver's ``ready`` in a background run's
+        context; returns at once in a turn's, outside any run, with no
+        approver, or for a request this context already waited for. The
+        permission engine calls it inside ``waiting_on_user()`` and before
+        its one-prompt-at-a-time lock, ``request_user_input`` calls it too
+        (a question asked directly waits there): waiting inside that lock
+        would hold every other prompt, a running turn's own included, and
+        that turn could never end.
+        """
+        ready = self._background_ready
+        if ready is None or not in_background_run() or _WAITED.get() is request:
+            return
+        await ready(request)
+        _WAITED.set(request)
+
+    async def _ask_in_background(self, request: UserInputRequest) -> str:
+        """A background run's input callback: ask through the approver set now."""
+        ask = self._background_ask
+        if ask is None:
+            raise UserInputUnavailable(NO_BACKGROUND_APPROVER)
+        return await ask(request)
 
     @property
     def agent_configs(self) -> list[AgentConfig]:
@@ -798,9 +878,11 @@ class BaseWorkflowManager(ABC):
         """Set in the context a background run's owner task runs in what the manager gives it.
 
         The turn's settings and services (read from the manager as the run
-        starts), and no input callback: the callback is per manager and per
-        context, and the run's context is a copy of the root's tool call's,
-        where a turn's callback may be set. With none, a question raises
+        starts), and the app's background approver as its input callback
+        (``_ask_in_background``, which reads the approver as each request
+        comes): the callback is per manager and per context, and the run's
+        context is a copy of the root's tool call's, where a turn's callback
+        may be set. Without an approver a question raises
         ``UserInputUnavailable`` and a permission prompt is denied, as after
         a turn. Must not raise.
         """
@@ -808,7 +890,7 @@ class BaseWorkflowManager(ABC):
 
         set_context_settings(self._settings)
         set_service_registry(self._services)
-        self._user_input_callback.set(None)
+        self._user_input_callback.set(self._ask_in_background)
 
     def _background_instances(self, conversation: SessionRef) -> frozenset[str]:
         """The instances working in ``conversation``'s background trees: their calls are kept.
@@ -3753,6 +3835,11 @@ class BaseWorkflowManager(ABC):
         without waiting still lends the slot: a run queued for one may then
         work in it before the asking run takes it back.
 
+        A background run's request waits first until the app can show it
+        (``until_user_can_answer``), the run ``input_required`` and its slot
+        lent meanwhile; one with no approver set (``set_background_input``)
+        raises ``UserInputUnavailable`` at once.
+
         Args:
             request: The user input request.
 
@@ -3760,8 +3847,9 @@ class BaseWorkflowManager(ABC):
             User's response string.
 
         Raises:
-            UserInputUnavailable: If no callback is registered, or the turn
-                this context comes from has ended (a RuntimeError).
+            UserInputUnavailable: If no callback is registered, the turn
+                this context comes from has ended, or a background run has
+                no approver to ask (a RuntimeError).
         """
         if request.run is None:
             request.run = get_active_run()
@@ -3787,13 +3875,28 @@ class BaseWorkflowManager(ABC):
                 "The turn this request comes from has ended; no one is there to answer it."
             )
 
-        # A call cancelled at its question was not run (workflow/interrupts.py).
+        if in_background_run() and self._background_ask is None:
+            logger.info(
+                "user_input_no_background_approver",
+                request_id=request.request_id,
+                tool_name=request.tool_name,
+            )
+            raise UserInputUnavailable(NO_BACKGROUND_APPROVER)
+
+        # A call cancelled at its question was not run (workflow/interrupts.py),
+        # also while it waits for its moment (until_user_can_answer).
         call = get_active_tool_call()
-        async with waiting_on_user():
-            if call is None:
-                return await callback(request)
-            with self._open_calls.asking(call.call_id):
-                return await callback(request)
+        try:
+            async with waiting_on_user():
+                if call is None:
+                    await self.until_user_can_answer(request)
+                    return await callback(request)
+                with self._open_calls.asking(call.call_id):
+                    await self.until_user_can_answer(request)
+                    return await callback(request)
+        finally:
+            if _WAITED.get() is request:
+                _WAITED.set(None)
 
     # Async context manager support
 

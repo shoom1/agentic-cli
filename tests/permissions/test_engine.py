@@ -1427,3 +1427,45 @@ class TestTheAskNamesTheRun:
         (request,), _ = w.request_user_input.await_args
         assert request.run is None
         assert request.prompt.startswith("Tool `web_fetch` wants:")
+
+
+class TestAPromptWaitsForItsMomentOutsideTheLock:
+    """A prompt the workflow says must wait (``until_user_can_answer``: a
+    background run's, until the app can show it) waits before the engine's
+    one-prompt-at-a-time lock: a prompt that comes meanwhile is asked first,
+    and the waiting one once its moment comes. Waiting inside the lock would
+    hold every other prompt, a running turn's included, which could then
+    never end."""
+
+    async def test_a_prompt_that_comes_meanwhile_is_asked_first(self, ctx):
+        import asyncio
+
+        moment = asyncio.Event()
+        asked: list[str] = []
+
+        class Workflow:
+            def can_request_user_input(self) -> bool:
+                return True
+
+            async def until_user_can_answer(self, request) -> None:
+                if "a.test" in request.prompt:
+                    await moment.wait()
+
+            async def request_user_input(self, request) -> str:
+                asked.append("a" if "a.test" in request.prompt else "b")
+                return ALLOW_ONCE_CHOICE
+
+        engine = PermissionEngine(settings=_stub_settings(), workflow=Workflow(), ctx=ctx)
+        http = [Capability("http.read", target_arg="url")]
+        waiting = asyncio.create_task(engine.check("web_fetch", http, {"url": "https://a.test/"}))
+        await asyncio.sleep(0)
+
+        other = await asyncio.wait_for(
+            engine.check("web_fetch", http, {"url": "https://b.test/"}), 5
+        )
+        assert asked == ["b"]
+        moment.set()
+        first = await asyncio.wait_for(waiting, 5)
+
+        assert asked == ["b", "a"]
+        assert (first.allowed, other.allowed) == (True, True)
