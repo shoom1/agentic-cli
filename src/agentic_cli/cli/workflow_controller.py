@@ -224,6 +224,10 @@ class WorkflowController:
         self.usage_tracker: "UsageTracker | None" = None
         # Status-bar jobs segment, published by JobMonitor; None when idle.
         self.jobs_status_segment: str | None = None
+        # Status-bar agents segment (the open conversation's background
+        # sub-agents at work: ``cli/agents_segment.py``), published by
+        # JobMonitor; None when none works.
+        self.agents_status_segment: str | None = None
         # Told as each published manager's background runs end
         # (``on_background_end``); None: no one.
         self._background_end: "Callable[[SessionRef | None, RunRef], None] | None" = None
@@ -873,9 +877,10 @@ class WorkflowController:
         """Update UI status bar with current workflow status.
 
         It names the model of the main agent, whose context the ``ctx``
-        segment shows (``_main_model``). In a sub-agent's view it names the
-        instance instead (``view_segment``: its status, its own ``ctx`` and
-        tokens), the jobs segment kept.
+        segment shows (``_main_model``), then the jobs segment and the agents
+        segment (``agents_status_segment``). In a sub-agent's view it names
+        the instance instead (``view_segment``: its status, its own ``ctx``
+        and tokens), the jobs and agents segments kept.
 
         Args:
             ui: UI session to update
@@ -886,6 +891,8 @@ class WorkflowController:
             parts = [self.view_segment()]
             if self.jobs_status_segment:
                 parts.append(self.jobs_status_segment)
+            if self.agents_status_segment:
+                parts.append(self.agents_status_segment)
             parts.extend(["Ctrl+C: cancel", "/back: main"])
             ui.set_status(" | ".join(parts))
         elif self._workflow is not None:
@@ -896,6 +903,8 @@ class WorkflowController:
                     parts.append(token_summary)
             if self.jobs_status_segment:
                 parts.append(self.jobs_status_segment)
+            if self.agents_status_segment:
+                parts.append(self.agents_status_segment)
             parts.extend(["Ctrl+C: cancel", "/help: commands"])
             ui.set_status(" | ".join(parts))
         # If still initializing, leave status bar unchanged

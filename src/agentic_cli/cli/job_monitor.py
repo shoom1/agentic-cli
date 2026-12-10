@@ -14,8 +14,17 @@ invalidates the app, which is safe to call from any coroutine. So the monitor
 renders job state into a status-bar segment and never prints.
 
 The monitor owns the *jobs* part of the status line; ``WorkflowController``
-remains the single composer of the full bar (model | tokens | jobs | hints) and
-reads the segment the monitor publishes via ``jobs_status_segment``.
+remains the single composer of the full bar (model | tokens | jobs | agents |
+hints) and reads the segment the monitor publishes via ``jobs_status_segment``.
+The jobs part's ``↻N`` counts, with the finished jobs that wait for the open
+conversation, its background sub-agents that ended untold (one cue: they
+wait while a turn runs or a view is open). The monitor also publishes the
+*agents* part (``agents_status_segment``, ``cli/agents_segment.py``) at each
+tick, and at once when a background run ends (``show_agents``): a run's
+working statuses (``queued``, ``running``, ``input_required``) change no
+stored record and tell nobody, so a tick is what sees them. A tick that
+finds background runs untold asks the app to tell them (``tell_background``):
+the fallback for a notice that was not idle when its run ended.
 """
 
 from __future__ import annotations
@@ -25,6 +34,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
+from agentic_cli.cli.agents_segment import agents_segment
 from agentic_cli.cli.waiting_jobs import KeptElsewhere, opens_anywhere, waiting_here
 from agentic_cli.logging import Loggers
 
@@ -72,6 +82,9 @@ class JobMonitor:
             conversation, asked when the workflow's ``can_resume`` says no
             (``waiting_jobs.opens_anywhere``): such a job waits for its
             conversation. Its answer is kept as ``can_resume``'s is.
+        tell_background: Called at a tick that finds background sub-agents
+            of the current conversation ended untold: the app tells them when
+            it is idle (``BackgroundNotices.due``). None: nobody.
     """
 
     def __init__(
@@ -84,9 +97,11 @@ class JobMonitor:
         note_ticks: int = _DEFAULT_NOTE_TICKS,
         conversation: "Callable[[], tuple[str | None, str | None]] | None" = None,
         kept_elsewhere: KeptElsewhere | None = None,
+        tell_background: "Callable[[], None] | None" = None,
     ) -> None:
         self._ui = ui
         self._kept_elsewhere = kept_elsewhere
+        self._tell_background = tell_background
         self._controller = controller
         self._settings = settings
         # (user, session) of the conversation shown: the resume cue counts its
@@ -99,8 +114,9 @@ class JobMonitor:
         self._states: dict[str, str] = {}
         # Recently-finished notes: ``[label, ticks_remaining]`` entries.
         self._notes: list[list[Any]] = []
-        # Last segment we published, to avoid redundant status-bar redraws.
+        # Last segments we published, to avoid redundant status-bar redraws.
         self._last_segment: str | None = None
+        self._last_agents: str | None = None
         # Per job id: whether its conversation can be opened, and when that
         # was asked (``_conversation_opens``), of the workflow ``_opens_of``.
         self._opens: dict[str, tuple[bool, float]] = {}
@@ -167,27 +183,76 @@ class JobMonitor:
                 logger.debug("job_monitor_poll_failed", exc_info=True)
 
     async def poll_once(self) -> str | None:
-        """Reconcile jobs, publish the segment, and refresh the bar on change.
+        """Reconcile jobs, publish the segments, and refresh the bar on change.
 
-        Returns the segment string (or ``None``). Exposed for tests so one
-        tick runs without the poll loop.
+        Returns the jobs segment string (or ``None``). Exposed for tests so
+        one tick runs without the poll loop. A tick that finds background
+        sub-agents ended untold calls ``tell_background``.
 
         ``list()`` runs on a worker thread: it takes the jobs directory's
         lock, which another CLI of the app may hold, and the tick must not
         freeze the prompt meanwhile. A stop during it (``stop()``) ends the
         tick; the thread's ``list()`` finishes on its own.
         """
-        jm = self._job_manager()
-        if jm is None:
+        if not self._controller.is_ready:
             return self._last_segment
-        # ``list()`` reconciles non-terminal jobs and returns all records.
-        recs = await asyncio.to_thread(jm.list)
-        segment = self._build_segment(recs, len(await self._waiting(recs)))
+        jm = self._job_manager()
+        recs: list[Any] = []
+        waiting = 0
+        if jm is not None:
+            # ``list()`` reconciles non-terminal jobs and returns all records.
+            recs = await asyncio.to_thread(jm.list)
+            waiting = len(await self._waiting(recs))
+        untold = len(self._untold())
+        segment = self._build_segment(recs, waiting, untold)
         self._controller.jobs_status_segment = segment
-        if segment != self._last_segment:
+        agents = self._agents()
+        if segment != self._last_segment or agents != self._last_agents:
             self._last_segment = segment
+            self._last_agents = agents
+            self._controller.agents_status_segment = agents
             self._controller.update_status_bar(self._ui)
+        if untold and self._tell_background is not None:
+            self._tell_background()
         return segment
+
+    def show_agents(self) -> None:
+        """Publish the agents segment now, and draw the bar when it changed:
+        a background run ended (``BackgroundNotices.ended``)."""
+        agents = self._agents()
+        if agents != self._last_agents:
+            self._last_agents = agents
+            self._controller.agents_status_segment = agents
+            self._controller.update_status_bar(self._ui)
+
+    def _workflow_and_conversation(self) -> tuple[Any, Any]:
+        """The ready workflow and the current conversation's ``SessionRef``
+        there; (None, None) when no workflow is ready or it keeps no runs."""
+        if not self._controller.is_ready:
+            return None, None
+        try:
+            workflow = self._controller.workflow
+        except RuntimeError:
+            return None, None
+        session_ref = getattr(workflow, "session_ref", None)
+        if session_ref is None or getattr(workflow, "agent_runs", None) is None:
+            return None, None
+        user, session = self._conversation() if self._conversation is not None else (None, None)
+        return workflow, session_ref(session, user)
+
+    def _untold(self) -> list[Any]:
+        """The current conversation's background sub-agents that ended untold."""
+        workflow, ref = self._workflow_and_conversation()
+        if workflow is None:
+            return []
+        return list(workflow.untold_background(ref.session_id, ref.user_id))
+
+    def _agents(self) -> str | None:
+        """The agents segment of the current conversation (``agents_segment``)."""
+        workflow, ref = self._workflow_and_conversation()
+        if workflow is None:
+            return None
+        return agents_segment(workflow.agent_runs.records(ref))
 
     async def _waiting(self, recs: list[Any]) -> list[Any]:
         """The finished jobs among ``recs`` that wait for the current conversation."""
@@ -230,11 +295,15 @@ class JobMonitor:
     # Segment construction
     # ------------------------------------------------------------------
 
-    def _build_segment(self, recs: list[Any], waiting: int = 0) -> str | None:
+    def _build_segment(self, recs: list[Any], waiting: int = 0, untold: int = 0) -> str | None:
         """Build the status-bar jobs segment from the current job records.
 
         ``waiting``: how many finished jobs wait for the current
-        conversation (``_waiting``), the ``↻N`` cue.
+        conversation (``_waiting``); ``untold``: how many of its background
+        sub-agents ended untold (``_untold``). Together they are the ``↻N``
+        cue, which names ``/jobs resume`` only when a job waits that nothing
+        tells on its own (``job_auto_resume`` off): background sub-agents
+        are told on their own.
         """
         from agentic_cli.tools.jobs.backends import TERMINAL_STATES
 
@@ -275,10 +344,12 @@ class JobMonitor:
         if active:
             parts.append("jobs: " + ", ".join(active))
         parts.extend(label for label, _ in self._notes)
-        if waiting:
-            # Off, nothing resumes them on its own: the cue says how to.
+        if waiting or untold:
+            # Off, nothing resumes the jobs on their own: the cue says how to.
+            count = waiting + untold
             parts.append(
-                f"↻{waiting} to resume" if auto_resume else f"↻{waiting}: /jobs resume"
+                f"↻{count}: /jobs resume" if waiting and not auto_resume
+                else f"↻{count} to resume"
             )
         return " · ".join(parts) if parts else None
 

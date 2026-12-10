@@ -125,10 +125,13 @@ class BackgroundNotices:
 
     def ended(self, conversation: "SessionRef | None", ref: "RunRef") -> None:
         """A background run ended (the manager's ``on_background_end``): the
-        notice is due.
+        status bar's agents segment is drawn again, and the notice is due.
 
         Called in the run's owner task: nothing runs here but scheduling.
         """
+        monitor = getattr(self._app, "_job_monitor", None)
+        if monitor is not None:
+            monitor.show_agents()
         self.due()
 
     def due(self) -> None:

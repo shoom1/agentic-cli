@@ -2349,6 +2349,7 @@ class BaseCLIApp:
             self.session, self._workflow_controller, settings=self._settings,
             conversation=lambda: (self._settings.default_user, self._session_id),
             kept_elsewhere=self._kept_elsewhere,
+            tell_background=self._background_notices.due,
         )
 
     async def run(self) -> None:
