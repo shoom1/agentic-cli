@@ -1588,8 +1588,20 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   with the start result. A background run's questions and permission prompts
   reach no one yet (a question fails, a prompt is denied). A release (a model
   switch, a backend switch, closing the app) ends it `interrupted`, waiting up
-  to 5 seconds, and it can be continued. Its result is read with
-  `check_agents` or `/agents`.
+  to 5 seconds, and it can be continued. Its end reaches the main agent in a
+  notice: as soon as the conversation is open and idle (no turn running, no
+  sub-agent's view open, the input line empty), also while the app waits at
+  the prompt, else when the turn ends, the CLI runs one notice turn for every
+  background run that ended since the last ("[Automatic sub-agent
+  notification — not written by the user]", the ask, each run's result
+  envelope as JSON), whatever `job_auto_resume` says; each run is told once,
+  across a restart too, and one the app closed under is named instead
+  ("These sub-agents were interrupted when the app closed: …"). In a view
+  they wait for `/back`, counted in the status bar's `↻N`; while they work
+  the status bar says `agents: 2 working · 1 queued` (`agents: 1 needs you`
+  when one waits on you). A program drives this itself with the manager's
+  `untold_background()` and `tell_background()` (provisional). Its result
+  is read with `check_agents` or `/agents`.
 
   ```python
   researcher = AgentConfig(name="researcher", prompt="Find facts.", background=True)
