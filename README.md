@@ -1549,14 +1549,15 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   time) gets three more tools beside `task` (with the
   policy's defaults, `task` alone): `message_agent(agent, message,
   interrupt=false)` sends one of its sub-agents a message, which an idle
-  one runs as a follow-up (the envelope comes back as `task`'s does) and a
-  running one gets before its next step, or, with `interrupt`, its run is
-  stopped and a new one starts with the message; `stop_agent(agent,
-  close=false)` stops its running run, leaving it idle, `close` also
-  closing it and its own sub-agents (a closed one cannot be messaged; its
-  work stays readable to the user); `check_agents(agent?)` lists its
-  sub-agents, newest first, with each one's status, last run, the first
-  lines of its result and its tokens. A sub-agent the user stopped is the
+  one runs as a follow-up (the envelope comes back as `task`'s does; one
+  whose first run worked in the background runs it there, and its start
+  result comes back) and a running one gets before its next step, or, with
+  `interrupt`, its run is stopped and a new one starts with the message;
+  `stop_agent(agent, close=false)` stops its running run, leaving it idle,
+  `close` also closing it and its own sub-agents (a closed one cannot be
+  messaged; its work stays readable to the user); `check_agents(agent?)`
+  lists its sub-agents, newest first, with each one's status, last run, the
+  first lines of its result and its tokens. A sub-agent the user stopped is the
   user's to continue. A run that did not complete fully (partial, failed,
   cancelled) names the tasks it left open in its envelope (`open_tasks`),
   so its parent can continue it; a message sent to a run that ended before
@@ -1693,7 +1694,8 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   back as it goes on, ahead of the runs that have not started, and say
   `running` again, unless it runs the question in a task of its own that
   the timeout cancels, which is taken for a stop: the run then works on
-  without its slot until it ends or asks again); an agent's own
+  without its slot, still saying `input_required`, until it ends or asks
+  again); an agent's own
   `limits=AgentLimits(...)` lies over the policy's, field by field. A run's
   last allowed model call is told to answer with what it has, and the run
   completes `partial` (`step limit reached`); past its time, or past its

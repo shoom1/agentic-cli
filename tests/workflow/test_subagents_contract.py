@@ -8946,12 +8946,14 @@ class TestAReleaseInterruptsBackgroundRuns:
         assert [log["event"] for log in logs if log["log_level"] in ("warning", "error")] == []
         assert texts_of(await asyncio.wait_for(crew.turn("Again."), 10)) == ["Hello again."]
 
-    async def test_a_hand_over_ends_it_interrupted_as_the_old_manager_is_released(
+    async def test_a_hand_over_and_the_old_managers_release_leave_it_interrupted(
         self, make_crew
     ):
         """A switch of backend lends the run's services to a new manager, gives
         them to it, then releases the old one (``WorkflowController.switch_backend``):
-        that release ends the old manager's background runs."""
+        the give ends the old manager's background runs
+        (``TestAHandOverEndsBackgroundRunsFirst``), and the release after it
+        leaves them so."""
         crew = make_crew(
             background_team(), store="sqlite",
             coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],

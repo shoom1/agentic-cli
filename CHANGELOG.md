@@ -616,21 +616,21 @@ the start of the entry's title.
 - **`/new` and `/resume` while background sub-agents work.** On a durable
   store, on the same backend, they leave the conversation's background runs
   working (`/new <other backend>` or a conversation another backend keeps
-  opens on a new manager, and the old manager's release interrupts them),
-  and the CLI keeps holding the conversation it left
-  (`ConversationLock.keep`, `kept`, `let_go`, `close`) until its last
-  background run ends (at exit, until the release has written their
-  records), so no other process opens it while they write to it;
-  deleting a conversation interrupts its background runs first (the
-  manager's `delete_session`, so `/sessions --delete` too), so none writes
-  into what is deleted; `/resume` back to it takes that hold again, and its
-  runs' notices are told there. On the memory store, which keeps one
-  conversation, `/new` stops the left conversation's background runs
-  (`interrupted`) before it drops it, and says so once: "Stopped 1
-  background sub-agent of the conversation you left: the memory store keeps
-  one conversation." ("Stopped 2 background sub-agents ..."). New
-  (provisional): the manager's `interrupt_background(*, session_id=None,
-  user_id=None, wait=BACKGROUND_RELEASE_WAIT)`.
+  opens on a new manager, and the hand-over of the run's services to it,
+  `give_services`, interrupts them), and the CLI keeps holding the
+  conversation it left (`ConversationLock.keep`, `kept`, `let_go`, `close`)
+  until its last background run ends (at exit, until the release has written
+  their records), so no other process opens it while they write to it;
+  deleting a conversation interrupts its background runs first (the manager's
+  `delete_session`, so `/sessions --delete` too), so none writes into what is
+  deleted; `/resume` back to it takes that hold again, and its runs' notices
+  are told there. On the memory store, which keeps one conversation, `/new`
+  stops the left conversation's background runs (`interrupted`) before it
+  drops it, and says so once: "Stopped 1 background sub-agent of the
+  conversation you left: the memory store keeps one conversation." ("Stopped 2
+  background sub-agents ..."). New (provisional): the manager's
+  `interrupt_background(*, session_id=None, user_id=None,
+  wait=BACKGROUND_RELEASE_WAIT)`.
 - **A working background sub-agent's view follows its run.** `/agent <id>` of
   an instance whose run works in the background shows that run there as it
   goes: what it reported so far, then each event as it comes, drawn as a run
@@ -1069,22 +1069,22 @@ the start of the entry's title.
   process exit does (`interrupted`, the sub-agent `idle`, so its parent may
   continue it). A sub-agent working in the background is shown there as its
   run goes (**A working background sub-agent's view follows its run.**).
-  `/back` waits for a run you started there that still works,
-  prints `── back to main ──`, and, when a run you started there ended, the
-  main agent gets one notice turn with its latest envelope (`tell_root`),
-  drawn as a job's notice is; the main agent's notices (finished jobs,
-  background sub-agents' ends) wait while a view is open, counted in `↻N`,
-  and are told after it (the jobs as `job_auto_resume` says). In a view `/status` shows the sub-agent's context,
-  `/compact` is refused, `/new` and `/resume` leave it first; a closed
-  sub-agent's view is read-only (no prompt). The app's `agent_view`,
+  `/back` waits for a run you started there that still works, prints `── back
+  to main ──`, and, when a run you started there ended, the main agent gets
+  one notice turn with its latest envelope (`tell_root`), drawn as a job's
+  notice is; the main agent's notices (finished jobs, background sub-agents'
+  ends) wait while a view is open, counted in `↻N`, and are told after it (the
+  jobs as `job_auto_resume` says). In a view `/status` shows the sub-agent's
+  context, `/compact` is refused, `/new` and `/resume` leave it first; a
+  closed sub-agent's view is read-only (no prompt). The app's `agent_view`,
   `open_agent_view(id)` and `leave_agent_view()` (provisional) are what the
-  commands call. The app's session (`BaseCLIApp.session`) has its six
-  dialog methods (`show_dialog`, `yes_no_dialog`, `message_dialog`,
-  `choice_dialog`, `dropdown_dialog`, `checklist_dialog`) wrapped as it is
-  assigned, so one dialog opens at a time: a command's dialog and a run's
-  question wait for each other, where thinking-prompt raises on a second
-  (a task may open one inside its own). An app keeps that by assigning its
-  session through `self.session`, not as a class attribute with a value.
+  commands call. The app's session (`BaseCLIApp.session`) has its six dialog
+  methods (`show_dialog`, `yes_no_dialog`, `message_dialog`, `choice_dialog`,
+  `dropdown_dialog`, `checklist_dialog`) wrapped as it is assigned, so one
+  dialog opens at a time: a command's dialog and a run's question wait for
+  each other, where thinking-prompt raises on a second (a task may open one
+  inside its own). An app keeps that by assigning its session through
+  `self.session`, not as a class attribute with a value.
 - **A parent's tools that continue its sub-agents, `message_agent`,
   `stop_agent` and `check_agents`, on both backends, with
   `SubAgentPolicy(follow_ups=True)`.** Every agent that can have sub-agents
@@ -1098,7 +1098,9 @@ the start of the entry's title.
   `message_agent(agent, message, interrupt=false)` sends one of the
   caller's own sub-agents a message: an idle one runs a follow-up with it
   (blocking; its envelope is the result, shown as a delegation, and counts
-  toward `max_runs_per_turn`); a running one gets it before its next step
+  toward `max_runs_per_turn`; an instance whose first run worked in the
+  background starts it there, and its start result is the result, as
+  `task`'s); a running one gets it before its next step
   (`{"success": true, "agent", "run", "status": "running", "note": "Your
   message was given to its run before its next step."}`), or, with
   `interrupt`, its run is cancelled by its parent ("stopped by its parent
@@ -1229,10 +1231,20 @@ the start of the entry's title.
   meanwhile, taking one back after ahead of the runs that have not
   started, so nested delegations never deadlock (a prompt no one can be
   shown lends nothing: `BaseWorkflowManager.can_request_user_input()`, an
-  input callback set for the turn, which has not ended); `task`'s
+  input callback set for the turn, which has not ended); a tool that puts
+  `asyncio.wait_for` or `asyncio.timeout` around a question
+  (`request_user_input`) and goes on when it fires has its run take its
+  slot back once the tool's task goes on from the cancel (at once when one
+  is free, else ahead of the runs that have not started, the run working on
+  meanwhile) and say `running` again, while a cancel that stops the run
+  takes nothing back (`SlotPool.lent(on_resume=)`, provisional, is told when
+  it goes on); a question a tool runs in a task of its own that its timeout
+  cancels is taken for a stop: that run works on without its slot, still
+  saying `input_required`, until it ends or asks again; `task`'s
   description says "At most 4 sub-agents work at once; more calls in one
-  response wait for a free slot."; provisional: `agentic_cli.workflow.agents.slots.SlotPool`,
-  the manager's delegations' `slots(conversation)`),
+  response wait for a free slot."; provisional:
+  `agentic_cli.workflow.agents.slots.SlotPool`, the manager's delegations'
+  `slots(conversation)`),
   `max_runs_per_turn` (20: a turn starts at most that many runs, at any
   depth; a `task` call past it starts no run, and its caller reads
   `{"success": false, "error": "This turn has already started 20 sub-agent
@@ -1268,7 +1280,18 @@ the start of the entry's title.
   asks for tools is its last, its calls dropped, and the run is cancelled
   likewise (`"token limit reached"`), that answer's text its result, while
   one that asks for none ends the run as it would, completed, its result
-  whole (a model that reports no usage counts none of its own).
+  whole (a model that reports no usage counts none of its own). A limit's
+  cancel stops the run also when it comes while the run's own task goes
+  through a brief cancel of its own work (an `asyncio.timeout`,
+  `asyncio.wait_for` or anyio cancel scope about to withdraw its cancel), as a
+  parent's or the user's stop does (**One sub-agent run can be cancelled
+  alone…**): `RunControl.cancel` makes no cancel of a task already being
+  cancelled, so as never to cut short the turn's Ctrl+C unwinding the run, and
+  makes it once the task works on with no cancel left, looked for after the
+  step that took the other, then every 50 ms
+  (`agentic_cli.workflow.agents.control.REARM_EVERY`); never while the turn
+  unwinds the run, nor once its work has ended (`finish`). A tool runs in a
+  task of its own on both backends, so a tool's own timeout never hides one.
   Construction refuses, with a `ValueError` naming the field, a limit that
   is not a positive int (a timeout: a positive, finite number; `True` and
   `False` are no numbers here) and a policy whose `limits` is not an
@@ -3688,32 +3711,6 @@ step; each entry says what to use instead.
 
 ### Fixed
 
-- **A limit or a stop that comes while a sub-agent run's own task goes
-  through a brief cancel still stops the run.** `RunControl.cancel` made no
-  cancel of a task already being cancelled, so as never to cut short the
-  turn's Ctrl+C unwinding the run; a brief cancel of the run's own work (an
-  `asyncio.timeout`, `asyncio.wait_for` or anyio cancel scope about to
-  withdraw its cancel) looked the same, and the cancel was lost: the run
-  worked on past its time limit, or its parent's or the user's stop, and
-  ended `cancelled` only at its own end. The cancel is now made once the
-  task works on with no cancel left, looked for after the step that took
-  the other, then every 50 ms
-  (`agentic_cli.workflow.agents.control.REARM_EVERY`); never while the turn
-  unwinds the run, nor once its work has ended (`finish`). A tool runs in a
-  task of its own on both backends, so a tool's own timeout never hid one.
-- **A sub-agent run whose tool gives up on a question takes its working
-  slot back.** A run lends its slot while it waits on the user; a tool that
-  put `asyncio.wait_for` or `asyncio.timeout` around `request_user_input`
-  and went on when it fired left its run working to its end without a slot
-  (another run could work in it: more than `max_active` at once, or
-  `max_background`) and saying `input_required`. The slot is now taken back
-  once the tool's task goes on from the cancel, at once when one is free,
-  else ahead of the runs that have not started (the run works on
-  meanwhile), and the run says `running` again; a cancel that stops the run
-  takes nothing back (`SlotPool.lent(on_resume=)`, provisional, is told
-  when it goes on). A question a tool runs in a task of its own that its
-  timeout cancels is taken for a stop: that run works on without its slot
-  until it ends or asks again.
 - **The embedding model's first download draws no progress bars over the
   prompt.** The knowledge base loads its model as it opens, and on a first
   run sentence-transformers downloads it (about 90 MB for the default
@@ -3744,22 +3741,6 @@ step; each entry says what to use instead.
   `ToolErrorPlugin` took for a tool that raised: each Ctrl+C during a tool
   call printed a `tool_raised` warning and its traceback over the prompt. A
   cancel is now no failure (`tool_cancelled`, at debug).
-
-- **A provider that reuses tool-call ids no longer leaves a stopped or failed
-  call unanswered.** A provider that numbers its call ids per response
-  (`call_0` in every one) reuses an id the conversation already holds, and
-  everything that pairs a result with its call by id took the later call for
-  answered by the earlier call's result: a call a stop or a failed turn left
-  open got no result (or, on Deep Agents, the earlier call's), and Claude and
-  OpenAI refused that request and every later one of the conversation. Both
-  backends now give a reused id an id of its own as the model's answer
-  arrives (`workflow.interrupts.fresh_call_id`: the old id and a short
-  suffix, `call_0-3f9a1c2b`; ADK's `InterruptedCallsPlugin.after_model_callback`,
-  Deep Agents' `InterruptedCallsMiddleware.awrap_model_call`, in every
-  agent's stack), so its result, the record and every later request name it
-  alone; an id new to the agent's conversation is kept as the provider gave
-  it. A conversation stored with an id twice is paired by position when its
-  open calls are answered: a result answers the call of its id before it.
 
 - **After a failed turn, a call that returned keeps its result on ADK too.**
   ADK stores a step's parallel results together, after the last, so a turn
@@ -4682,7 +4663,19 @@ step; each entry says what to use instead.
   to answer them);
   ADK's warning goes to the debug log (`adk_dropped_open_calls`). On Deep
   Agents `InterruptedCallsMiddleware` takes `PatchToolCallsMiddleware`'s
-  place.
+  place. A provider that numbers its call ids per response (`call_0` in
+  every one) reuses an id the conversation already holds, and what pairs a
+  result with its call by id would take the later call for answered by the
+  earlier call's result, leaving a call a stop or a failed turn left open
+  unanswered (which Claude and OpenAI refuse): both backends give a reused
+  id an id of its own as the model's answer arrives
+  (`workflow.interrupts.fresh_call_id`: the old id and a short suffix,
+  `call_0-3f9a1c2b`; ADK's `InterruptedCallsPlugin.after_model_callback`,
+  Deep Agents' `InterruptedCallsMiddleware.awrap_model_call`, in every
+  agent's stack), so its result, the record and every later request name it
+  alone; an id new to the agent's conversation is kept as the provider gave
+  it. A conversation stored with an id twice is paired by position when its
+  open calls are answered: a result answers the call of its id before it.
 - **Ctrl+C names the background jobs it leaves running.** A stopped request
   does not stop the jobs it submitted, and nothing said so; after
   "Operation cancelled..." one line now names each that is still queued or
