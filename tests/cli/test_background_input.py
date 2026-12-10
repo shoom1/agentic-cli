@@ -421,7 +421,11 @@ class TestANoticeWaitsForTheDialog:
             await app.process_input("Go.")
             await asyncio.wait_for(on_screen.wait(), 10)
             HELD["go"].set()
-            await until(lambda: crew.records()[1].status == RUN_COMPLETED)  # ends meanwhile
+            # The two researchers share one script, so either may take the
+            # write and the other the hold: the one that held ends meanwhile,
+            # the other still waits on the dialog.
+            await until(lambda: sorted(r.status for r in crew.records())
+                        == sorted([RUN_COMPLETED, RUN_INPUT_REQUIRED]))
             await asyncio.sleep(0.05)
             assert not app._background_notices.idle()
             assert not told()  # no notice turn under the dialog
