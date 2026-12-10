@@ -7,12 +7,13 @@ sub-agents with none. An agent with sub-agents, its own or types it may start
 at run time (``spawn.can_have_children``), gets the framework's ``task`` tool
 (``task_tool.build_task_tool``) among its tools (the root's offer fixed when
 it is built, a sub-agent's rewritten for each model call by
-``RunControlMiddleware``; with ``SubAgentPolicy.follow_ups`` (or, for the
-root, when a run it starts may work in the background), also the
+``RunControlMiddleware``; with ``SubAgentPolicy.follow_ups``, also the
 parent's other tools, ``task_tool.build_follow_up_tools``): a call hands the
 brief to the manager's ``Delegations``, which runs the sub-agent's graph apart
 from the caller's stream (``DeepAgentsWorkflowManager._run_agent``) and
-answers with the result envelope. Only the app's agent types are offered (and
+answers with the result envelope. The root gets the parent's other tools
+whenever a run it starts may work in the background, a skill's too, with or
+without ``task``. Only the app's agent types are offered (and
 the framework's own ``general_purpose`` type, when the app's policy enables it):
 there is no automatic general-purpose sub-agent of Deep Agents', and none of its
 file tools. ``graphs``, when given, is filled with every agent's graph by name:
@@ -329,7 +330,8 @@ def build_agent(
 
     Raises:
         AgentGraphError: A delegating agent's own tools include one named
-            ``task``, the name of its delegation tool.
+            ``task``, the name of its delegation tool, or one named like
+            the parent's other tools it gets (``_own_tools``).
     """
     name = config.name
     model_side = _model_side(
@@ -354,14 +356,18 @@ def build_agent(
     delegates = delegations is not None and can_have_children(
         config, configs, delegations().policy, root=root
     )
-    follows = delegates and delegations is not None and (
-        delegations().policy.follow_ups or delegations().background_possible(name, root=root)
+    # The root whose skills alone start its background runs gets the
+    # parent's tools too: it has no ``task``, and a notice tells it to
+    # continue one.
+    follows = delegations is not None and (
+        (delegates and delegations().policy.follow_ups)
+        or delegations().background_possible(name, root=root)
     )
     own = _own_tools(config, tools, delegates=delegates, follows=follows)
     if delegates and delegations is not None:
         own = [*own, build_task_tool(name, delegations, root=root, warn=warn)]
-        if follows:
-            own = [*own, *build_follow_up_tools(delegations)]
+    if follows and delegations is not None:
+        own = [*own, *build_follow_up_tools(delegations)]
     return create_agent(
         model=chat_model,
         tools=own,

@@ -9211,6 +9211,94 @@ class TestASkillsBackgroundRun:
         ]
 
 
+def skill_only_team(skill: str) -> list[AgentConfig]:
+    """A coordinator with ``skill`` and no sub-agents, and the helper only a
+    skill may start, which runs in the background and may block."""
+    return [agent("coordinator", skills=[skill]),
+            helper(spawnable_by=frozenset({"skill"}), tools=(contract_lookup, contract_block),
+                   background=True)]
+
+
+class TestASkillOnlyRootsBackgroundRun:
+    """Spec 5.1: a root whose background runs come from its skills alone (no
+    sub-agents, no type agents may start: no ``task``) still gets
+    ``message_agent``, ``stop_agent`` and ``check_agents``, and its roster:
+    the notice of a run the app closed under tells it to use them."""
+
+    async def test_it_checks_stops_and_continues_its_skills_run(self, make_crew, project):
+        crew = make_crew(
+            skill_only_team(make_skill(project.parent / "skills")), subagents=SKILLS,
+            coordinator=[calls(load("research", "c1")), says("Started it."),
+                         calls(check("c2")), calls(stop("helper-1", "c3")), says("Stopped it."),
+                         calls(message("helper-1", "Go on.", "c4")), says("Asked it again.")],
+            helper=[calls(use("contract_block", "h1")), says("Went on.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+        names = crew.tool_names("coordinator")
+        assert "task" not in names
+        assert names[-3:] == ["message_agent", "stop_agent", "check_agents"]
+
+        await asyncio.wait_for(crew.turn("How is it?"), 10)
+        await until(lambda: not crew.background())
+        await crew.manager.load_session(SESSION, user_id=USER)  # its roster taken again
+        await asyncio.wait_for(crew.turn("Go on."), 10)
+        await until(lambda: not crew.background())
+
+        read = crew.results_read("coordinator")
+        checked = json.loads(read["c2"])["agents"]
+        assert [(row["agent"], row["run_status"]) for row in checked] == [("helper-1", RUN_RUNNING)]
+        assert json.loads(read["c3"]) == {
+            "success": True, "agent": "helper-1", "status": INSTANCE_IDLE,
+            "stopped": "helper-1#1", "closed": [],
+        }
+        assert json.loads(read["c4"]) == {
+            "success": True, "agent": "helper-1", "run": "helper-1#2", "status": RUN_RUNNING,
+        }
+        assert [(r.ref.run, r.mode, r.status, r.cancelled_by) for r in crew.records()] == [
+            ("helper-1#1", "background", RUN_CANCELLED, "parent"),
+            ("helper-1#2", "background", RUN_COMPLETED, None),
+        ]
+        assert crew.records()[-1].result == "Went on."
+        opened = crew.opening("coordinator", -1)[0]
+        assert opened.startswith(ROSTER_OPEN) and "- helper-1 (helper, idle)" in opened
+
+    async def test_not_without_a_background_type(self, make_crew, project):
+        crew = make_crew(
+            [agent("coordinator", skills=[make_skill(project.parent / "skills")]),
+             helper(spawnable_by=frozenset({"skill"}), tools=(contract_lookup,))],
+            subagents=SKILLS,
+            coordinator=[calls(load("research", "c1")), says("Done.")],
+            helper=[says("Found it.")],
+        )
+
+        await asyncio.wait_for(crew.turn(), 10)
+
+        offered = set(crew.tool_names("coordinator"))
+        assert not {"task", "message_agent", "stop_agent", "check_agents"} & offered
+        assert [r.mode for r in crew.records()] == ["blocking"]
+
+    async def test_an_own_tool_of_one_of_their_names_fails_the_build(self, make_crew, project):
+        from agentic_cli.workflow.config import AgentGraphError
+
+        def check_agents(agent: str = "") -> dict:
+            """An application's own."""
+            return {"success": True}
+
+        coordinator, helper_type = skill_only_team(make_skill(project.parent / "skills"))
+        coordinator.tools = [check_agents]
+        crew = make_crew([coordinator, helper_type], subagents=SKILLS)
+
+        with pytest.raises(AgentGraphError) as exc:
+            await crew.turn()
+
+        assert str(exc.value) == (
+            "Agent 'coordinator' continues its sub-agents through tools named message_agent, "
+            "stop_agent and check_agents, so its own tools cannot include 'check_agents'; "
+            "rename that tool."
+        )
+
+
 #: What ``contract_stubborn`` did: ``STUBBORN["took"]`` is set when it took a
 #: cancel and went on, ``STUBBORN["go"]`` lets it end.
 STUBBORN: dict[str, asyncio.Event] = {}

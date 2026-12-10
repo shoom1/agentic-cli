@@ -1582,7 +1582,8 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   `queued` at once, with a note, and starts by itself. `task`'s description
   notes each type that runs in the background for the main agent and states
   the limit. A main agent that can start one has `message_agent`,
-  `stop_agent` and `check_agents` and its roster without `follow_ups`: a
+  `stop_agent` and `check_agents` and its roster without `follow_ups` (and
+  without `task`, when its skills alone start such a run): a
   message to an idle background instance starts its next run in the
   background too, and a skill whose type runs there answers `load_skill`
   with the start result. A background run's question or permission prompt

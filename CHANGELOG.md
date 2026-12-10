@@ -718,8 +718,9 @@ the start of the entry's title.
   limit ("At most 4 sub-agents work in the background at once; more start
   when one finishes."). A main agent that can start one gets
   `message_agent`, `stop_agent` and `check_agents` (and its roster) without
-  `follow_ups`: a message to an idle background instance starts its next
-  run in the background (the same start result), a working one is steered,
+  `follow_ups`, and without `task` when only its skills start one: a
+  message to an idle background instance starts its next run in the
+  background (the same start result), a working one is steered,
   interrupted (`interrupt=true`) or stopped (`cancelled_by: parent`) as a
   blocking one is, and the user's `/agent stop` stops it. A skill whose type
   runs in the background for the main agent answers `load_skill` with the

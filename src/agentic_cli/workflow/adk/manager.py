@@ -622,19 +622,20 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         which declares for each request what the run that asks may start, and
         whose calls run each sub-agent on that type's own runner
         (``_run_agent``); with
-        ``SubAgentPolicy.follow_ups``, or, for the root, when a run it starts
-        may work in the background (``Delegations.background_possible``), it
-        also gets ``message_agent``, ``stop_agent`` and ``check_agents``
-        (``FollowUpTool``). Only the root's
+        ``SubAgentPolicy.follow_ups`` it also gets ``message_agent``,
+        ``stop_agent`` and ``check_agents`` (``FollowUpTool``), and so does
+        the root when a run it starts may work in the background
+        (``Delegations.background_possible``), a skill's too, whether or not
+        it delegates. Only the root's
         long-running tools are wrapped: a pending one would pause a
         sub-agent's run for good.
 
         Raises:
             AgentGraphError: A delegating agent's own tools include one named
-                ``task``, its delegation tool's name, or, with ``follow_ups`` (or
-                for a root that may start a background run), one named like one
-                of the parent's other tools (its MCP tools, known only once
-                they connect, excepted).
+                ``task``, its delegation tool's name, or, with ``follow_ups``, one
+                named like one of the parent's other tools; a root that may
+                start a background run, one named like those (its MCP tools,
+                known only once they connect, excepted).
         """
         built = build_adk_model(
             model if model is not None else self._resolved_models[config.name],
@@ -643,8 +644,8 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         tools = self._assemble_agent_tools(config, service_map, root=root)
         if root:
             tools = self._wrap_long_running(tools)
+        names = _tool_names(tools)
         if delegates:
-            names = _tool_names(tools)
             if TASK_TOOL in names:
                 raise AgentGraphError(
                     f"Agent {config.name!r} delegates to sub-agents through a tool named "
@@ -654,15 +655,17 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
             tools = [*tools, TaskTool(
                 config.name, lambda: self._delegations, root=root, warn=model is None,
             )]
-            if self.subagent_policy.follow_ups or self._delegations.background_possible(
-                config.name, root=root
-            ):
-                clash = next((name for name in FOLLOW_UP_TOOLS if name in names), None)
-                if clash is not None:
-                    raise AgentGraphError(
-                        FOLLOW_UP_CLASH_ERROR.format(agent=config.name, tool=clash)
-                    )
-                tools = [*tools, *follow_up_tools(lambda: self._delegations)]
+        # The root whose skills alone start its background runs gets them too:
+        # it has no ``task``, and a notice tells it to continue one.
+        if (delegates and self.subagent_policy.follow_ups) or (
+            self._delegations.background_possible(config.name, root=root)
+        ):
+            clash = next((name for name in FOLLOW_UP_TOOLS if name in names), None)
+            if clash is not None:
+                raise AgentGraphError(
+                    FOLLOW_UP_CLASH_ERROR.format(agent=config.name, tool=clash)
+                )
+            tools = [*tools, *follow_up_tools(lambda: self._delegations)]
         instruction = config.get_prompt(self._settings)
         return LlmAgent(
             name=config.name,
