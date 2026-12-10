@@ -91,11 +91,15 @@ from agentic_cli.workflow.agents.roster import ROSTER_CLOSE, ROSTER_HEADER, ROST
 from agentic_cli.workflow.agents.slots import SlotPool
 from agentic_cli.workflow.agents.spawn import GENERAL_PURPOSE, GENERAL_PURPOSE_PROMPT
 from agentic_cli.workflow.agents.envelope import (
+    BACKGROUND_NOTICE_ASK,
+    BACKGROUND_NOTICE_ASK_SEVERAL,
+    BACKGROUND_NOTICE_HEADER,
     INTERRUPTED_ERROR,
     STEP_LIMIT_ERROR,
     TIME_LIMIT_ERROR,
     TOKEN_LIMIT_ERROR,
     read_envelope,
+    record_envelope,
     view_notice,
 )
 from agentic_cli.workflow.config import AgentConfig
@@ -9417,3 +9421,292 @@ class TestAHandOverEndsBackgroundRunsFirst:
         finally:
             await new.manager.cleanup()
             await old.manager.cleanup()
+
+
+# -- a background run's notice: one notice for the runs ended since the last ------------------
+
+
+@register_tool(capabilities=EXEMPT, description="Let a held call go (a contract-test tool).")
+async def contract_let_go() -> dict:
+    """Let the held call go, and wait until no background run of the
+    conversation works: a run that ends while the calling turn runs."""
+    HELD["go"].set()
+    workflow = get_service(WORKFLOW)
+    conversation = get_active_turn()
+    await until(lambda: not workflow._delegations.background_tree(conversation))
+    return {"success": True}
+
+
+async def told(crew: Crew) -> list[WorkflowEvent]:
+    """One ``tell_background`` of the crew's conversation, run to its end; its events."""
+    return [event async for event in crew.manager.tell_background()]
+
+
+def notice_lines(crew: Crew, call: int = -1) -> list[str]:
+    """The lines of the last message of the coordinator's request ``call``: a notice's."""
+    return crew.last_message("coordinator", call).split("\n")
+
+
+class TestTheBackgroundNotice:
+    """A background run that ended waits untold (``untold_background``);
+    one notice turn (``tell_background``) tells the root every run that ended
+    since the last, marked told as the turn starts; a run that ends while it
+    runs is the next notice. The notice is no message the user typed, and
+    the outside-content mark the runs brought is written with it."""
+
+    async def test_two_runs_that_ended_are_one_notice(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1"),
+                               delegate("researcher", "Find Y.", "c2")),
+                         says("Started two."), says("Both are back.")],
+            researcher=[says("X is 42."), says("Y is 7.")],
+        )
+        await asyncio.wait_for(crew.turn("Find X and Y."), 10)
+        await until(lambda: not crew.background())
+        untold = crew.manager.untold_background()
+        assert sorted((r.ref.run, r.told) for r in untold) == [
+            ("researcher-1#1", False), ("researcher-2#1", False),
+        ]
+
+        events = await told(crew)
+
+        assert texts_of(events) == ["Both are back."]
+        header, ask, *bodies = notice_lines(crew)
+        assert (header, ask) == (BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK_SEVERAL)
+        envelopes = [json.loads(body) for body in bodies]
+        assert [e["run"] for e in envelopes] == [r.ref.run for r in untold]  # in end order
+        assert sorted(e["result"] for e in envelopes) == ["X is 42.", "Y is 7."]
+        assert all(e["status"] == RUN_COMPLETED for e in envelopes)
+        assert [r.told for r in crew.records()] == [True, True]
+        assert crew.manager.untold_background() == []
+        recent = await crew.manager.recent_messages(SESSION, user_id=USER)
+        assert [m["content"] for m in recent] == ["Find X and Y.", "Started two.", "Both are back."]
+        info = await crew.manager.session_info(SESSION, user_id=USER)
+        assert (info.title, info.turns) == ("Find X and Y.", 1)
+
+    async def test_nothing_to_tell_is_no_turn(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Back."), says("[never asked]")],
+            researcher=[says("X is 42.")],
+        )
+        assert await told(crew) == []  # before any run
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        await told(crew)
+
+        assert await told(crew) == []
+        assert crew.requests("coordinator") == 3
+
+    async def test_a_run_that_ends_during_its_notice_is_the_next_notice(self, make_crew):
+        """The runs marked told are those the notice names; one that ends
+        while the root reads them waits for the next notice."""
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",), tools=(contract_let_go,)),
+             background_team()[1]],
+            coordinator=[calls(delegate("researcher", "Find X.", "c1"),
+                               delegate("researcher", "Find Y.", "c2"),
+                               delegate("researcher", "Find Z.", "c3")),
+                         says("Started three."),
+                         calls(use("contract_let_go", "n1")), says("Two are back."),
+                         says("The third is back.")],
+            researcher=[says("Found one."), says("Found two."), calls(use("contract_hold", "r1")),
+                        says("Found three.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        await until(lambda: len(crew.manager.untold_background()) == 2)
+        first = [r.ref.run for r in crew.manager.untold_background()]
+        (third,) = crew.background()
+
+        assert texts_of(await asyncio.wait_for(told(crew), 10)) == ["Two are back."]
+
+        header, ask, *bodies = notice_lines(crew, -2)  # the request before the tool's result
+        assert (header, ask) == (BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK_SEVERAL)
+        assert [json.loads(body)["run"] for body in bodies] == first
+        assert [(r.ref.run, r.told) for r in crew.manager.untold_background()] == [(third, False)]
+
+        assert texts_of(await asyncio.wait_for(told(crew), 10)) == ["The third is back."]
+
+        header, ask, body = notice_lines(crew)
+        assert (header, ask) == (BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK)
+        assert json.loads(body)["run"] == third
+        assert json.loads(body)["result"] == "Found three."
+        assert {r.told for r in crew.records()} == {True}
+        assert await told(crew) == []
+
+    async def test_its_envelope_passes_the_tool_result_cap(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Back.")],
+            researcher=[says("X is 42. " * 500)],
+        )
+        crew.manager.settings.tool_result_max_chars = 2_000
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        await told(crew)
+
+        header, ask, body = notice_lines(crew)
+        assert (header, ask) == (BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK)
+        read = json.loads(body)
+        assert len(body) <= 2_000
+        assert (read["agent"], read["status"]) == ("researcher-1", RUN_COMPLETED)
+        assert read["result"].startswith("X is 42.") and "characters cut]" in read["result"]
+        assert "tool-output/researcher-1" in read["truncated"]
+
+    async def test_the_mark_its_runs_brought_is_written_with_it(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Read the page.", "c1")),
+                         says("Started it."), says("Noted.")],
+            researcher=[calls(use("contract_bring_outside_content", "r1")), says("Read it.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        before = await crew.marked()
+
+        await told(crew)
+
+        assert before is False
+        assert await crew.marked() is True
+
+    async def test_a_run_a_model_switch_interrupted_is_told_with_its_envelope(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("It was cut short.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        await asyncio.wait_for(
+            crew.manager.reinitialize(model="claude-haiku-4-5", preserve_sessions=True), 10
+        )
+
+        assert texts_of(await told(crew)) == ["It was cut short."]
+
+        header, ask, body = notice_lines(crew)
+        assert (header, ask) == (BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK)
+        assert (json.loads(body)["status"], json.loads(body)["error"]) == (
+            RUN_INTERRUPTED, INTERRUPTED_ERROR,
+        )
+
+    async def test_it_blocks_no_event_loop(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Back.")],
+            researcher=[says("X is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        with no_blocking_calls():
+            events = await told(crew)
+
+        assert texts_of(events) == ["Back."]
+
+    async def test_the_default_policy_tells_nothing(self, make_crew):
+        crew = make_crew(
+            team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Done."),
+                         says("[never asked]")],
+            researcher=[says("X is 42.")],
+        )
+        await crew.turn()
+
+        assert crew.manager.untold_background() == []
+        assert await told(crew) == []
+        assert [r.told for r in crew.records()] == [None]
+        assert crew.requests("coordinator") == 2
+
+
+class TestTheBackgroundNoticeAcrossARestart:
+    """``told`` is kept with the records, so a run is told once across a
+    restart; a run that ended untold is told after it from its record; a
+    background run the app closed under (a release interrupted it, or the
+    process was gone while it worked) is named in the notice's interrupted
+    sentence, once."""
+
+    async def test_told_runs_are_never_told_again(self, make_crew):
+        first = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Back.")],
+            researcher=[says("X is 42.")],
+        )
+        await asyncio.wait_for(first.turn(), 10)
+        await until(lambda: not first.background())
+        await told(first)
+        await first.manager.cleanup()
+        second = make_crew(background_team(), store="sqlite", coordinator=[says("[never asked]")])
+
+        await second.manager.initialize_services()
+        await second.manager.load_session(SESSION, user_id=USER)
+
+        assert [(r.ref.run, r.told) for r in second.records()] == [("researcher-1#1", True)]
+        assert second.manager.untold_background() == []
+        assert await told(second) == []
+        assert second.requests("coordinator") == 0
+
+    async def test_a_run_that_ended_untold_is_told_after_it_from_its_record(self, make_crew):
+        first = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[says("X is 42.")],
+        )
+        await asyncio.wait_for(first.turn(), 10)
+        await until(lambda: not first.background())
+        await first.manager._agent_records_written(first.conversation)
+        await first.manager.cleanup()
+        second = make_crew(background_team(), store="sqlite", coordinator=[says("Back.")])
+        await second.manager.initialize_services()
+        await second.manager.load_session(SESSION, user_id=USER)
+
+        assert texts_of(await told(second)) == ["Back."]
+
+        (record,) = second.records()
+        assert notice_lines(second) == [
+            BACKGROUND_NOTICE_HEADER, BACKGROUND_NOTICE_ASK,
+            json.dumps(record_envelope(record), ensure_ascii=False),
+        ]
+        assert json.loads(notice_lines(second)[2])["result"] == "X is 42."
+        assert record.told is True
+
+    @pytest.mark.parametrize("how", ["released", "killed"])
+    async def test_a_run_the_app_closed_under_is_named_once(self, make_crew, monkeypatch, how):
+        """``released``: the exit's release interrupted it and wrote it so;
+        ``killed``: the store still holds it working (the process was gone)."""
+        first = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(first.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        if how == "killed":
+            await first.manager._agent_records_written(first.conversation)
+            monkeypatch.setattr(first.manager, "_save_agent_records", written_no_more)
+        await asyncio.wait_for(first.manager.cleanup(), 10)
+        second = make_crew(background_team(), store="sqlite",
+                           coordinator=[says("I will ask the user."), says("[never asked]")])
+        await second.manager.initialize_services()
+        await second.manager.load_session(SESSION, user_id=USER)
+        (record,) = second.records()
+        assert (record.status, record.told) == (RUN_INTERRUPTED, False)
+
+        assert texts_of(await told(second)) == ["I will ask the user."]
+
+        assert notice_lines(second) == [
+            BACKGROUND_NOTICE_HEADER,
+            "These sub-agents were interrupted when the app closed: researcher-1 (Find X.). "
+            "Continue one with message_agent, or ask the user.",
+        ]
+        assert await told(second) == []
+        await second.manager._agent_records_written(second.conversation)
+        stored = await second.manager._load_agent_records(second.conversation)
+        assert [run["told"] for run in stored["runs"]] == [True]

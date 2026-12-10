@@ -64,6 +64,7 @@ from agentic_cli.workflow.agents.delegate import (
     RunFailed,
     waiting_on_user,
 )
+from agentic_cli.workflow.agents.envelope import background_notice, record_envelope
 from agentic_cli.workflow.agents.policy import SubAgentPolicy, as_policy
 from agentic_cli.workflow.agents.records import (
     RECORDS_NOT_STORED,
@@ -75,8 +76,10 @@ from agentic_cli.workflow.agents.runs import (
     INSTANCE_CLOSED,
     INSTANCE_RUNNING,
     RUN_END_STATUSES,
+    RUN_INTERRUPTED,
     RUN_STARTED,
     AgentRuns,
+    RunRecord,
     run_instance,
 )
 from agentic_cli.workflow.agents.spawn import GENERAL_PURPOSE, can_have_children
@@ -736,15 +739,21 @@ class BaseWorkflowManager(ABC):
         return delegations
 
     def _background_ended(self, conversation: SessionRef | None, delegated: Delegated) -> None:
-        """Take what a background run left as it ended: its mark on the conversation.
+        """Take what a background run left as it ended: its mark on the conversation, its envelope.
 
         Its call's result carried nothing back (that was its start), so the
         outside-content mark its end state holds, which no gate saw, is
         marked here as ``_user_ran`` does; the next turn that writes (a
-        notice, ``tell_root``) writes it into the conversation's state.
+        notice, ``tell_root``) writes it into the conversation's state. The
+        envelope is kept as the cap leaves it (cut, its full output saved
+        now) until the notice that tells it takes it (``tell_background``).
         """
         if conversation is not None:
             self._mark_outside(conversation, delegated)
+            if delegated.run is not None:
+                self._background_results[(conversation, delegated.run.run or "")] = self._capped(
+                    delegated.run.instance, dict(delegated.result)
+                )
 
     def _mark_outside(self, conversation: SessionRef, delegated: Delegated) -> None:
         """Mark ``conversation`` with each tool name a run's end state carries.
@@ -755,6 +764,27 @@ class BaseWorkflowManager(ABC):
         for value in delegated.state.values():
             if isinstance(value, str) and value:
                 self._outside_marks.mark(conversation, value)
+
+    @property
+    def _background_results(self) -> dict[tuple[SessionRef, str], dict[str, Any]]:
+        """The envelope of each background run that ended and is not told yet, by
+        conversation and run id, as the cap left it (``_background_ended``)."""
+        held = self.__dict__.get("_background_results_held")
+        if held is None:
+            held = self.__dict__["_background_results_held"] = {}
+        return held
+
+    def on_background_end(
+        self, callback: Callable[[SessionRef | None, RunRef], None] | None
+    ) -> None:
+        """Tell ``callback`` (its conversation, the run) each time a background run ends (provisional).
+
+        Called on the event loop, in the run's owner task, after the end is
+        recorded and its envelope kept; a callback that tells the root
+        schedules that elsewhere. One callback at a time: a later one
+        replaces it; None removes it. A callback that raises is logged.
+        """
+        self._delegations.on_background_end(callback)
 
     def _background_context(self) -> None:
         """Set in the context a background run's owner task runs in what the manager gives it.
@@ -985,7 +1015,8 @@ class BaseWorkflowManager(ABC):
         unless it raised: its sub-agent records and their loading
         (``agent_runs``), the calls it recorded (``OpenCalls``: a failed
         turn's too), its usage ledger, its main agent's roster, the latest
-        result of each instance the user ran (``instance_result``) and its
+        result of each instance the user ran (``instance_result``), the
+        envelopes of its background runs not told yet and its
         numbering (``Delegations``), so
         a conversation of the same id starts as a new one.
         """
@@ -1009,6 +1040,8 @@ class BaseWorkflowManager(ABC):
         self._rosters.forget(conversation)
         for key in [k for k in self._instance_results if k[0] == conversation]:
             del self._instance_results[key]
+        for key in [k for k in self._background_results if k[0] == conversation]:
+            del self._background_results[key]
         delegations = self.__dict__.get("_delegations_made")
         if delegations is not None:
             delegations.forget(conversation)
@@ -1442,6 +1475,84 @@ class BaseWorkflowManager(ABC):
             async with contextlib.aclosing(self._deliver_notice(text, ref)) as events:
                 async for event in events:
                     yield event
+
+    def untold_background(
+        self, session_id: str | None = None, user_id: str | None = None
+    ) -> list[RunRecord]:
+        """The conversation's background runs that ended and no notice told the root (provisional).
+
+        Their records, in the order their ends were recorded; as this
+        manager holds them (they load with ``load_session`` and each turn).
+        """
+        ref = self.session_ref(session_id, user_id)
+        waiting = [
+            record for record in self.agent_runs.records(ref)
+            if record.told is False and record.status in RUN_END_STATUSES
+        ]
+        return sorted(waiting, key=lambda r: self.agent_runs.end_order(ref, r.ref.run or ""))
+
+    async def tell_background(
+        self, *, session_id: str | None = None, user_id: str | None = None
+    ) -> AsyncGenerator[WorkflowEvent, None]:
+        """Run the root agent on one notice of the background runs that ended since the last (provisional).
+
+        A turn as ``tell_root``'s, whose text is ``background_notice``: every
+        run of the conversation that ended and was not told, each with its
+        envelope (as the cap left it when the run ended; a run that ended in
+        an earlier process, from its record), and the runs the app closed
+        under named in one sentence. The runs are marked told as the turn
+        starts, before the root runs, so none is told twice, a restart
+        included; a run that ends during the turn is the next notice.
+        Nothing to tell: no turn, no events.
+
+        Yields:
+            The turn's ``WorkflowEvent``s.
+
+        Raises:
+            NotImplementedError: The backend cannot (it has no
+                ``_deliver_notice``), raised as iteration starts, before any
+                turn.
+        """
+        if type(self)._deliver_notice is BaseWorkflowManager._deliver_notice:
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot tell its root agent a notice (tell_background)."
+            )
+        if not self.untold_background(session_id, user_id):
+            return
+        async with self._turn(session_id, user_id) as ref:
+            untold = self.untold_background(session_id, user_id)
+            if not untold:
+                return
+            text = self._background_notice(ref, untold)
+            self.agent_runs.mark_told(ref, [record.ref.run or "" for record in untold])
+            async with contextlib.aclosing(self._deliver_notice(text, ref)) as events:
+                async for event in events:
+                    yield event
+
+    def _background_notice(self, ref: SessionRef, untold: list[RunRecord]) -> str:
+        """The notice text for ``untold``, taking the envelopes this manager kept.
+
+        A run this manager holds an envelope of is told with it. An
+        interrupted run it holds none of ended in an earlier process (the
+        exit's release, or a process that was gone): it is named in the
+        sentence for the runs the app closed under.
+        """
+        ended: list[RunRecord] = []
+        interrupted: list[RunRecord] = []
+        envelopes: dict[str, dict[str, Any]] = {}
+        for record in untold:
+            run = record.ref.run or ""
+            kept = self._background_results.pop((ref, run), None)
+            if kept is None and record.status == RUN_INTERRUPTED:
+                interrupted.append(record)
+                continue
+            ended.append(record)
+            envelopes[run] = kept if kept is not None else self._capped(
+                record.ref.instance, record_envelope(record)
+            )
+        text = background_notice(ended, interrupted, envelopes=envelopes)
+        assert text is not None  # untold is not empty
+        return text
 
     async def _deliver_notice(
         self, text: str, ref: SessionRef
