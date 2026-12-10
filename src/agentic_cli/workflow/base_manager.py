@@ -2588,9 +2588,10 @@ class BaseWorkflowManager(ABC):
                     # the borrower, which knows nothing of their conversations.
                     delegations = self.__dict__.get("_delegations_made")
                     if delegations is not None:
-                        # Shielded as the release's is: a cancel here lets the
-                        # runs finish ending (each recorded ``interrupted``),
-                        # then raises; nothing moved, the switch is abandoned.
+                        # Shielded as the release's wait is: a cancel here raises
+                        # at once and nothing moved (the switch is abandoned),
+                        # while the interrupt finishes in its own task, so a run
+                        # that outlives the wait is still cancelled again.
                         interrupting = asyncio.ensure_future(
                             delegations.interrupt_background(wait=BACKGROUND_RELEASE_WAIT)
                         )

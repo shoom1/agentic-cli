@@ -9342,39 +9342,48 @@ class TestAHandOverEndsBackgroundRunsFirst:
         ]
         assert not crew.background()
 
-    async def test_a_cancel_during_the_hand_over_ends_them_and_keeps_the_services(
-        self, make_crew
+    async def test_a_cancelled_hand_over_still_stops_a_run_that_outlives_the_wait(
+        self, make_crew, monkeypatch
     ):
+        """The shield lets the interrupt reach the end of its wait after the give
+        was cancelled: a run that took the first cancel and went on is logged and
+        cancelled again, and ends ``interrupted``. The services stay the old
+        manager's, the switch being abandoned."""
+        from agentic_cli.workflow import base_manager, live_events
+
+        monkeypatch.setattr(base_manager, "BACKGROUND_RELEASE_WAIT", 0.05)
+        monkeypatch.setattr(live_events, "STOP_GRACE", 0.5)
         STUBBORN.update(started=asyncio.Event(), took=asyncio.Event(), go=asyncio.Event())
+        team = [agent("coordinator", sub_agents=("researcher",)),
+                agent("researcher", tools=(contract_stubborn,), background=True)]
         crew = make_crew(
-            [agent("coordinator", sub_agents=("researcher",)),
-             agent("researcher", tools=(contract_stubborn,), background=True)],
-            store="sqlite",
+            team, store="sqlite",
             coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
             researcher=[calls(use("contract_stubborn", "r1")), says("[never asked]")],
         )
         await asyncio.wait_for(crew.turn(), 10)
         await asyncio.wait_for(STUBBORN["started"].wait(), 10)
-        new = make_crew(
-            [agent("coordinator", sub_agents=("researcher",)),
-             agent("researcher", tools=(contract_stubborn,), background=True)],
-            store="sqlite",
-        )
+        new = make_crew(team, store="sqlite")
         loan = crew.manager.lend_services()
         await new.manager.initialize_services(services=loan)
 
-        giving = asyncio.create_task(crew.manager.give_services(loan))
-        await asyncio.wait_for(STUBBORN["took"].wait(), 10)  # the interrupt is waiting
-        giving.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await giving
-        STUBBORN["go"].set()
-        await until(lambda: not crew.background())
+        with capture_logs() as logs:
+            giving = asyncio.create_task(crew.manager.give_services(loan))
+            await asyncio.wait_for(STUBBORN["took"].wait(), 10)  # the interrupt is waiting
+            giving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await giving
+            try:
+                # ``go`` is never set: only a second cancel ends the run.
+                await until(lambda: not crew.background(), within=15)
+            finally:
+                STUBBORN["go"].set()
 
-        # The interrupt finished: the run's end is recorded, and the switch did not happen.
         assert [(r.ref.run, r.status) for r in crew.records()] == [
             ("researcher-1#1", RUN_INTERRUPTED),
         ]
+        assert [log["run"] for log in logs
+                if log["event"] == "background_run_outlived_release"] == ["researcher-1#1"]
         assert loan.given is False
         assert all(crew.manager._service_set.owns(key, svc) for key, svc in loan.services.items())
 

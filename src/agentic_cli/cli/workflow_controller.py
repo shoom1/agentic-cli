@@ -737,7 +737,8 @@ class WorkflowController:
             # BACKGROUND_RELEASE_WAIT under its locks for the old manager's
             # background runs to end, then moves all at once): the old manager
             # keeps them, and runs on, but a cancel there leaves its
-            # background runs ended ``interrupted``.
+            # background runs ending ``interrupted`` (the interrupt finishes
+            # in its own task).
             try:
                 await old_workflow.give_services(loan)
             except asyncio.CancelledError:
