@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from agentic_cli.workflow.agents.policy import SubAgentPolicy
     from agentic_cli.workflow.base_manager import BaseWorkflowManager
     from agentic_cli.workflow.config import AgentConfig
+    from agentic_cli.workflow.sessions import RunRef, SessionRef
     from thinking_prompt import ThinkingPromptSession
 
 logger = Loggers.cli()
@@ -223,10 +224,31 @@ class WorkflowController:
         self.usage_tracker: "UsageTracker | None" = None
         # Status-bar jobs segment, published by JobMonitor; None when idle.
         self.jobs_status_segment: str | None = None
+        # Told as each published manager's background runs end
+        # (``on_background_end``); None: no one.
+        self._background_end: "Callable[[SessionRef | None, RunRef], None] | None" = None
         # While a sub-agent's view is open, what the bar says of its instance,
         # in place of the main agent's model and tokens; None in the main
         # conversation.
         self.view_segment: "Callable[[], str] | None" = None
+
+    def on_background_end(
+        self, callback: "Callable[[SessionRef | None, RunRef], None] | None"
+    ) -> None:
+        """Tell ``callback`` as each background run of the workflow ends: the
+        manager published now and every one published later (a start, a
+        revive, a backend switch) is given it (its ``on_background_end``).
+        None: no one."""
+        self._background_end = callback
+        if self._workflow is not None:
+            self._watch(self._workflow)
+
+    def _watch(self, manager: "BaseWorkflowManager") -> None:
+        """Give ``manager``, as it is published, the background-end callback
+        (an application's own manager without ``on_background_end`` gets none)."""
+        install = getattr(manager, "on_background_end", None)
+        if self._background_end is not None and callable(install):
+            install(self._background_end)
 
     @property
     def agent_configs(self) -> tuple["AgentConfig", ...]:
@@ -422,6 +444,7 @@ class WorkflowController:
             if loan is not None:
                 await lender.give_services(loan)
             self._workflow = manager  # at once after the give
+            self._watch(manager)
             if lender is not None and self._lender is lender:
                 self._lender = None
                 self._spawn_cleanup(lender)
@@ -754,6 +777,7 @@ class WorkflowController:
                 await self._cleanup_manager(new_workflow)
                 raise RuntimeError("WorkflowController is closed")
         self._workflow = new_workflow  # at once: no await since the give
+        self._watch(new_workflow)
         self._backend = backend
         self._init_error = None
         cleanup = self._spawn_cleanup(old_workflow)

@@ -19,10 +19,11 @@ whichever way it changed and wherever a Ctrl+C lands.
 
 What writes to the conversation runs here too, under the core's turn lock,
 which every switch takes as well: a turn (``run_turn``), ``/compact``
-(``compact``), and a finished job's notice (``run_job_resume``), for each
+(``compact``), a finished job's notice (``run_job_resume``), for each
 job that waits for the conversation (``deliver_finished_jobs``, by
-``cli/waiting_jobs.py``'s rule, which ``waiting_jobs`` names them by), each
-held to write first (an id this run made is held from its first write).
+``cli/waiting_jobs.py``'s rule, which ``waiting_jobs`` names them by), and
+the notice of its background sub-agents that ended (``deliver_background``),
+each held to write first (an id this run made is held from its first write).
 ``BaseCLIApp`` forwards to them, on its parts as they are (``TurnParts``).
 Each drops first the conversations ``/new`` left on the memory store that
 the workflow's store may still hold, the workflow being down then or their
@@ -268,6 +269,9 @@ class ConversationCore:
         #: said: the deliveries the CLI makes on its own say it once per
         #: conversation.
         self._said_not_told: set[tuple[str, str | None]] = set()
+        #: The conversation and the background runs a notice could not start
+        #: a turn for (``deliver_background``): not tried again for them.
+        self._background_stuck: tuple[str | None, frozenset[str]] | None = None
         #: Conversations ``/new`` left on the memory store that the
         #: workflow's store may still hold (the workflow was down then, or
         #: their lookup or delete raised): dropped once a workflow is ready,
@@ -729,6 +733,70 @@ class ConversationCore:
             turns=True,
         )
 
+    async def deliver_background(self, parts: TurnParts) -> bool:
+        """Tell the main agent, in one notice turn, the background runs of this
+        conversation that ended untold.
+
+        The workflow's ``tell_background``, drawn by the processor's
+        ``process_background``: under the turn lock as ``tell_root``, held to
+        write, ``turned`` (the main agent answered) and ``written``; the
+        conversations ``/new`` left dropped around it (``drop_left``). Only
+        on a ready workflow (it starts none). The runs are looked at again
+        under the lock: a notice that ran meanwhile told them. A notice whose
+        turn could not start (the conversation open in another process, or
+        the turn refused or failed before it ran: its runs still untold) is
+        said once: it is not tried again for the same runs here; a run that
+        ends since, or the conversation opened anew, tries again.
+
+        Args:
+            parts: The app's parts it runs on.
+
+        Returns:
+            Whether a notice turn ran and told them: False when none waits,
+            the workflow is not ready, or its turn could not start.
+
+        Raises:
+            asyncio.CancelledError: Ctrl+C stopped it, as the processor
+                says, or while it waited for the turn lock.
+        """
+        controller = parts.controller
+        if not controller.is_ready or not self._untold(parts):
+            return False
+        async with self.turn_lock:
+            untold = self._untold(parts)
+            if not untold or self._background_stuck == (self.session_id, untold):
+                return False
+            if not self._held_to_write(parts.ui):
+                self._background_stuck = (self.session_id, untold)
+                return False
+            async with self._dropping_left(parts):
+                self.turned = True
+                result = await parts.processor.process_background(
+                    workflow_controller=controller,
+                    ui=parts.ui,
+                    settings=parts.settings,
+                    usage_tracker=parts.tracker,
+                    session_id=self.session_id,
+                )
+                if getattr(result, "status", None) is not TurnStatus.UNAVAILABLE:
+                    self.written = True
+            if untold <= self._untold(parts):
+                self._background_stuck = (self.session_id, untold)
+                return False
+            return True
+
+    def _untold(self, parts: TurnParts) -> frozenset[str]:
+        """The background runs of this conversation that ended untold, by run
+        id: none when the workflow is not ready, or keeps none."""
+        controller = parts.controller
+        if not controller.is_ready:
+            return frozenset()
+        untold_of = getattr(controller.workflow, "untold_background", None)
+        if untold_of is None:
+            return frozenset()
+        user = getattr(parts.settings, "default_user", None)
+        return frozenset(record.ref.run or "" for record in untold_of(self.session_id, user))
+
     async def _write(
         self,
         parts: TurnParts,
@@ -1084,6 +1152,7 @@ class ConversationCore:
         if not same:
             self.opened_empty, self.written = opened_empty, False
             self.deferred = deferred
+        self._background_stuck = None  # opened anew: its notice is tried again
         _start_over(parts, moved=moved)
 
     def _at(self, place: Place | None) -> Place:

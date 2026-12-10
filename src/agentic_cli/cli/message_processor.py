@@ -47,6 +47,10 @@ logger = Loggers.cli()
 # processing opened end with it, out of the transcript, so 0.4 has none left
 # to end and says nothing; the request says this line in its place, once.
 CANCELLED_LINE = "Operation cancelled..."
+#: The line before a notice turn that tells the main agent its background
+#: sub-agents ended (``runs``: ``<instance> (<status>)``, comma-separated).
+BACKGROUND_TELLING_ONE = "↻ Background sub-agent ended: {runs} — telling the main agent."
+BACKGROUND_TELLING = "↻ Background sub-agents ended: {runs} — telling the main agent."
 
 # Under a free-text question's answer field. thinking-prompt opens a text
 # field for viewing: keys typed at it before Enter are dropped.
@@ -763,6 +767,61 @@ class MessageProcessor:
             def _source(workflow):
                 return workflow.tell_root(
                     text, session_id=session_id, user_id=settings.default_user
+                )
+
+            return await self._run_turn(
+                _source, workflow_controller, ui, settings, usage_tracker
+            )
+
+    async def process_background(
+        self,
+        workflow_controller: "WorkflowController",
+        ui: "ThinkingPromptSession",
+        settings: "BaseSettings",
+        usage_tracker: "UsageTracker | None" = None,
+        session_id: str | None = None,
+    ) -> TurnResult:
+        """Tell the main agent its background sub-agents ended, as a notice turn.
+
+        The source is ``workflow.tell_background``: one turn of the main
+        agent on the notice of every background run of the conversation that
+        ended untold, drawn as ``process_notice``'s, after a line naming them
+        (``BACKGROUND_TELLING``).
+
+        Args:
+            workflow_controller: Controller managing workflow lifecycle.
+            ui: UI session for output.
+            settings: Application settings.
+            usage_tracker: Optional tracker for accumulating LLM token usage.
+            session_id: The conversation, the app's durable session.
+
+        Returns:
+            The turn's outcome; ``UNAVAILABLE`` when the workflow is not
+            ready or no run waits to be told.
+
+        Raises:
+            asyncio.CancelledError: Ctrl+C stopped it, as it stops a turn:
+                ``CANCELLED_LINE`` has been said, once.
+        """
+        async with _says_so_when_stopped(ui, lambda: _job_manager(workflow_controller)):
+            if not await workflow_controller.ensure_initialized(ui):
+                return TurnResult(
+                    TurnStatus.UNAVAILABLE, error="workflow not initialized"
+                )
+            workflow = workflow_controller.workflow
+            untold = workflow.untold_background(session_id, settings.default_user)
+            if not untold:
+                return TurnResult(TurnStatus.UNAVAILABLE, error="nothing to tell")
+
+            bind_context(user_id=settings.default_user)
+            logger.info("handling_background_notice", runs=len(untold))
+            runs = ", ".join(f"{record.ref.instance} ({record.status})" for record in untold)
+            line = BACKGROUND_TELLING_ONE if len(untold) == 1 else BACKGROUND_TELLING
+            ui.add_message("system", line.format(runs=runs))
+
+            def _source(workflow):
+                return workflow.tell_background(
+                    session_id=session_id, user_id=settings.default_user
                 )
 
             return await self._run_turn(
