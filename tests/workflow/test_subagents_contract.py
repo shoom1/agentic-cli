@@ -8934,3 +8934,40 @@ class TestAReleaseInterruptsBackgroundRuns:
         assert [log["event"] for log in logs if log["log_level"] in ("warning", "error")] == []
         stored = await new.manager._load_agent_records(new.conversation)
         assert records_kept(stored) == [("researcher-1#1", RUN_INTERRUPTED)]
+
+
+class TestABackgroundRunsMark:
+    """A background run's outside-content mark reaches the conversation through
+    the manager (its call's result does not carry it back): a notice to the
+    root (``tell_root``) writes it, as it writes a user's run's."""
+
+    async def test_the_manager_holds_the_mark_its_end_carried(self, make_crew):
+        crew = make_crew(background_team(), coordinator=[], researcher=[])
+        key = "outside_content" if crew.backend == "deepagents" else OUTSIDE_CONTENT_KEY
+
+        crew.manager._background_ended(
+            crew.conversation,
+            Delegated(result={"success": True}, state={key: "contract_bring_outside_content"},
+                      run=None),
+        )
+
+        assert crew.manager._outside_marks.get(crew.conversation) == (
+            "contract_bring_outside_content"
+        )
+
+    async def test_a_notice_writes_the_mark_it_brought(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Read the page.", "c1")), says("Started it."),
+                         says("Noted.")],
+            researcher=[calls(use("contract_bring_outside_content", "r1")), says("Read it.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        before = await crew.marked()
+
+        events = [event async for event in crew.manager.tell_root("A notice.")]
+
+        assert before is False
+        assert texts_of(events) == ["Noted."]
+        assert await crew.marked() is True

@@ -731,8 +731,23 @@ class BaseWorkflowManager(ABC):
                 open_calls=getattr(self, "_open_calls", None),
                 tool_names=self._agent_tool_names,
                 background_context=self._background_context,
+                background_ended=self._background_ended,
             )
         return delegations
+
+    def _background_ended(self, conversation: SessionRef | None, delegated: Delegated) -> None:
+        """Take what a background run left as it ended: its mark on the conversation.
+
+        Its call's result carried nothing back (that was its start), so the
+        outside-content mark its end state holds, which no gate saw, is
+        marked here as ``_user_ran`` does; the next turn that writes (a
+        notice, ``tell_root``) writes it into the conversation's state.
+        """
+        if conversation is None:
+            return
+        for value in delegated.state.values():
+            if isinstance(value, str) and value:
+                self._outside_marks.mark(conversation, value)
 
     def _background_context(self) -> None:
         """Set in the context a background run's owner task runs in what the manager gives it.

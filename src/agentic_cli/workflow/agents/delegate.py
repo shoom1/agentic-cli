@@ -708,6 +708,10 @@ class Delegations:
             it (``BaseWorkflowManager._background_context``: its settings and
             services, and no input callback). Must not raise. None: nothing
             more than the run's own span, reporter and conversation.
+        background_ended: Told each background run's envelope as the run
+            ends, before ``on_background_end``'s callback: the manager keeps
+            the outside-content mark it brought
+            (``BaseWorkflowManager._background_ended``). None: no one.
     """
 
     def __init__(
@@ -722,6 +726,7 @@ class Delegations:
         open_calls: OpenCalls | None = None,
         tool_names: ToolNames | None = None,
         background_context: Callable[[], None] | None = None,
+        background_ended: Callable[[SessionRef | None, Delegated], None] | None = None,
     ) -> None:
         self._runs = runs
         self.policy = policy
@@ -757,6 +762,7 @@ class Delegations:
         # The same for its background trees (``max_background``).
         self._background_pools: dict[SessionRef | None, SlotPool] = {}
         self._background_context = background_context
+        self._background_ended = background_ended
         self._on_background_end: Callable[[SessionRef | None, RunRef], None] | None = None
         # The background runs at work, by (conversation, run id), and the
         # events of each instance's latest background run, by (conversation,
@@ -1995,12 +2001,13 @@ class Delegations:
         (``_finished``: no caller, so nothing but this task's own cancel
         ends it with a caller's). Then the slot its start took and its task
         never claimed goes back, it is no longer working (``background_tree``),
-        its events end, its span closes, and its end is told to
-        ``on_background_end``'s callback.
+        its events end, its span closes, and its end is told:
+        the manager first (``background_ended``), then ``on_background_end``'s
+        callback.
         """
         key = (conversation, ref.run or "")
         try:
-            await self._finished(ref, call_id, inner, control, conversation)
+            delegated = await self._finished(ref, call_id, inner, control, conversation)
         finally:
             if held:
                 self.background_slots(conversation).release(held.pop())
@@ -2008,6 +2015,8 @@ class Delegations:
             ended.set()
             events.close()
             close_turn_scope(scope)
+        if self._background_ended is not None:
+            self._background_ended(conversation, delegated)
         callback = self._on_background_end
         if callback is not None:
             try:

@@ -4233,6 +4233,30 @@ class TestInterruptingBackgroundRuns:
         assert [r.status for r in runs.records(CONVERSATION)] == [RUN_INTERRUPTED]
 
 
+class TestTheEndOfABackgroundRun:
+    """The manager is told a background run's envelope (its outside-content mark)
+    as the run ends, before ``on_background_end``'s callback."""
+
+    async def test_the_manager_is_told_its_envelope_before_the_callback(self):
+        told: list[Any] = []
+        made = delegations(
+            answering(state={"outside_content": "web_fetch"})[0], types=IN_BACKGROUND,
+            background_ended=lambda conversation, delegated: told.append(
+                ("manager", conversation, delegated.result["status"], dict(delegated.state))
+            ),
+        )
+        made.on_background_end(lambda conversation, ref: told.append(("app", conversation, ref.run)))
+
+        turn = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(turn.task, 5)
+        await until(lambda: not made.background_tree(CONVERSATION))
+
+        assert told == [
+            ("manager", CONVERSATION, RUN_COMPLETED, {"outside_content": "web_fetch"}),
+            ("app", CONVERSATION, "researcher-1#1"),
+        ]
+
+
 class TestTheOffersWarning:
     """``task_offer`` warns of a type without a description only when asked
     (a build asks, a per-request offer does not)."""
