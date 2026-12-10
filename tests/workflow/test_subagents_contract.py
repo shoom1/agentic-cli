@@ -10025,6 +10025,42 @@ class TestTheBackgroundNoticeAcrossARestart:
         stored = await second.manager._load_agent_records(second.conversation)
         assert [run["told"] for run in stored["runs"]] == [True]
 
+    async def test_its_runs_are_stored_told_before_the_notice_is_delivered(
+        self, make_crew, monkeypatch
+    ):
+        """Before the root runs, so before the notice can be kept: a crash in
+        between loses the notice rather than tells its runs twice."""
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Back.")],
+            researcher=[says("X is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        await crew.manager._agent_records_written(crew.conversation)
+        stored: list[list[bool | None]] = []
+        save = crew.manager._save_agent_records
+
+        async def saving(conversation: SessionRef, data: Any) -> None:
+            await save(conversation, data)
+            stored.append([run["told"] for run in data["runs"]])
+
+        monkeypatch.setattr(crew.manager, "_save_agent_records", saving)
+        at_delivery: list[list[bool | None] | None] = []
+        deliver = crew.manager._deliver_notice
+
+        async def delivering(text: str, ref: SessionRef):
+            at_delivery.append(stored[-1] if stored else None)
+            async for event in deliver(text, ref):
+                yield event
+
+        monkeypatch.setattr(crew.manager, "_deliver_notice", delivering)
+
+        assert texts_of(await told(crew)) == ["Back."]
+
+        assert at_delivery == [[True]]
+
     async def test_records_with_a_cancelled_run_that_names_no_one_are_ignored(
         self, make_crew
     ):

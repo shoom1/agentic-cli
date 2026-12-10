@@ -655,7 +655,9 @@ the start of the entry's title.
   then each run's result envelope as JSON, a line each, in the order they
   ended, through the tool result cap; a run that ends while it runs is the
   next notice, told right after it. Its runs are marked told as the turn
-  starts, so none is told twice, across a restart too. After a restart a
+  starts, and their records written so before the main agent runs, so none
+  is told twice, across a restart too (a crash in between loses the notice
+  instead). After a restart a
   background run the app closed under (a release interrupted it at exit, or
   the process was gone while it worked) is named instead: "These sub-agents
   were interrupted when the app closed: researcher-1 (Find X.). Continue one

@@ -1651,8 +1651,10 @@ class BaseWorkflowManager(ABC):
         envelope (as the cap left it when the run ended; a run that ended in
         an earlier process, from its record), and the runs the app closed
         under named in one sentence. The runs are marked told as the turn
-        starts, before the root runs, so none is told twice, a restart
-        included; a run that ends during the turn is the next notice.
+        starts, and their records written so, before the root runs (which
+        may keep the notice), so none is told twice, a restart included (a
+        crash in between loses the notice instead); a run that ends during
+        the turn is the next notice.
         Nothing to tell: no turn, no events.
 
         Yields:
@@ -1672,6 +1674,9 @@ class BaseWorkflowManager(ABC):
                 return
             text = self._background_notice(ref, untold)
             self.agent_runs.mark_told(ref, [record.ref.run or "" for record in untold])
+            # Stored told before the root runs, which may keep the notice: a
+            # crash in between loses the notice rather than tells it twice.
+            await self._agent_records_written(ref)
             async with self._delivering(text, ref) as events:
                 async for event in events:
                     yield event
