@@ -1825,7 +1825,9 @@ attempt is rolled back), `cleanup()`, `reinitialize()` and the one release
 they all run (`_release_resources`). The release marks the manager
 uninitialized, takes what the backend holds, closes the services, then closes
 the rest in one task of its own, in a fixed order, awaited under a shield:
-Ctrl+C during a model switch stops only the wait, and nothing is left open. A
+Ctrl+C during a model switch stops only the wait, and nothing is left open.
+The release (and the hand-over of services to another backend's manager) first
+ends the sub-agent runs working in the background `interrupted`. A
 model switch (`reinitialize(preserve_sessions=True)`) keeps the conversation's
 session store and services, also when it fails. A backend of your own
 implements `backend_type`, `_get_state_tools`, `_do_initialize` (its build)
@@ -1855,7 +1857,8 @@ agent is processing: it cancels the CLI's input handler, which runs every
 turn, so a stopped turn raises `asyncio.CancelledError`. Cancelling the caller cancels and awaits the event
 consumer before the turn is torn down; the boxes the request's processing
 opened end with it, and `Operation cancelled...` says once that the request
-was stopped. The whole request stops, its sub-agents too, and every tool call
+was stopped. The whole request stops, its sub-agents too (a sub-agent run
+working in the background is no part of it and works on), and every tool call
 the model made is given one result, so the next turn starts from a history
 every provider accepts: a call that finished keeps its result, a running one
 is answered "Interrupted by the user before it finished; it may have partly

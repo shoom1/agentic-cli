@@ -388,7 +388,7 @@ def _own_tools(
     A model is offered one tool per name, so a delegating agent's own tool
     named ``task`` would take its delegation tool's place, or lose it; so
     would one named like a tool of the parent's that ``follows`` (the policy's
-    ``follow_ups``) gives it.
+    ``follow_ups``, or a root that may start a background run) gives it.
     """
     if delegates and any(tool.name == TASK_TOOL for tool in tools):
         raise AgentGraphError(

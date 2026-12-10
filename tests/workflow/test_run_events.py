@@ -91,6 +91,7 @@ class TestFollowing:
         stream = events.follow()
         assert (await anext(stream)).content == "one"
         await stream.aclose()
+        assert not events._followers  # let go: no queue keeps filling
         events.report(note("two"))  # nobody follows: nothing waits for it
         events.close()
         assert texts(await asyncio.wait_for(followed(events), 5)) == ["one", "two"]

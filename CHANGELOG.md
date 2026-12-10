@@ -630,8 +630,9 @@ the start of the entry's title.
   the manager and written by a notice to the main agent (`tell_root`). Its
   result is read with `check_agents` or `/agents`.
 - **A release ends the background runs `interrupted`.** `cleanup()`,
-  `reinitialize()` (a model switch) and the release of a backend switch's
-  old manager first end each background run `interrupted` (not
+  `reinitialize()` (a model switch), `give_services` (a backend switch hands
+  the services to the new manager before releasing the old one) and that
+  release first end each background run `interrupted` (not
   `cancelled`: no one stopped it), while what it runs on is still attached,
   waiting up to `BACKGROUND_RELEASE_WAIT` (5 s,
   `agentic_cli.workflow.base_manager`): its records are written and its

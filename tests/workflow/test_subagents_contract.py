@@ -81,7 +81,12 @@ from agentic_cli.workflow.agents import (
     SubAgentPolicy,
 )
 from agentic_cli.workflow.agents.control import STEP_LIMIT_NOTE, RunControl
-from agentic_cli.workflow.agents.delegate import Delegated, FollowUpRequest, started_by
+from agentic_cli.workflow.agents.delegate import (
+    RUNS_PER_TURN_ERROR,
+    Delegated,
+    FollowUpRequest,
+    started_by,
+)
 from agentic_cli.workflow.agents.roster import ROSTER_CLOSE, ROSTER_HEADER, ROSTER_MAX, ROSTER_OPEN
 from agentic_cli.workflow.agents.slots import SlotPool
 from agentic_cli.workflow.agents.spawn import GENERAL_PURPOSE, GENERAL_PURPOSE_PROMPT
@@ -8688,7 +8693,7 @@ class TestABackgroundRun:
         assert (crew.background_slots().free, crew.background_slots().waiting) == (4, 0)
 
     async def test_a_turn_cancelled_right_after_the_start_leaves_it_working(self, make_crew):
-        """Review Focus 1: Ctrl+C while the root still talks after ``task``
+        """Ctrl+C while the root still talks after ``task``
         returned a start result stops the turn alone."""
         crew = make_crew(
             background_team(),
@@ -8798,10 +8803,10 @@ class TestTheBackgroundPool:
         assert (crew.background_slots().free, crew.background_slots().waiting) == (2, 0)
 
     async def test_a_blocking_run_under_a_background_run(self, make_crew):
-        """Review Focus 5: the leaf takes the background pool (the middle lends
-        it its slot), a turn's end spares it, it counts in the background
-        run's own span (``max_runs_per_turn`` 1: the start took the turn's
-        one), and as it ends its slot goes straight back to the middle, ahead
+        """A blocking run under a background run: the leaf takes the background
+        pool (the middle lends it its slot), a turn's end spares it, it counts
+        in the background run's own span (``max_runs_per_turn`` 1: the start
+        took the turn's one), and as it ends its slot goes straight back to the middle, ahead
         of a background start queued meanwhile."""
         crew = make_crew(
             [agent("coordinator", sub_agents=("middle", "checker")),
@@ -8849,7 +8854,7 @@ class TestTheBackgroundPool:
 
 
 class TestAReleaseInterruptsBackgroundRuns:
-    """Review Focus 4 and spec 10.1: a release (cleanup, a model switch's
+    """Spec 10.1: a release (cleanup, a model switch's
     ``reinitialize``) first ends each background run ``interrupted``, before
     anything is detached: its records are written, and nothing fails on a
     detached session service."""
@@ -9170,3 +9175,197 @@ class TestASkillsBackgroundRun:
         assert crew.tool_names("coordinator")[-3:] == [
             "message_agent", "stop_agent", "check_agents",
         ]
+
+
+#: What ``contract_stubborn`` did: ``STUBBORN["took"]`` is set when it took a
+#: cancel and went on, ``STUBBORN["go"]`` lets it end.
+STUBBORN: dict[str, asyncio.Event] = {}
+
+
+@register_tool(capabilities=EXEMPT, description="Take one cancel and go on (a contract-test tool).")
+async def contract_stubborn() -> dict:
+    """Wait for ``STUBBORN["go"]``; a cancel is taken once, and stops it once let go."""
+    STUBBORN["started"].set()
+    try:
+        await STUBBORN["go"].wait()
+    except asyncio.CancelledError:
+        STUBBORN["took"].set()
+        await STUBBORN["go"].wait()
+        raise
+    return {"success": True}
+
+
+class TestABackgroundRunsAskNoOne:
+    """A background run has no input callback, though the root's turn that
+    started it had one: its question is unavailable and a permission prompt no
+    rule decides is denied, and nothing reaches the callback."""
+
+    async def test_its_question_and_its_prompt_reach_no_callback(self, make_crew, project):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_ask, "write_file"), background=True)],
+            coordinator=[calls(delegate("researcher", "Ask, then write.", "c1")),
+                         says("Started it.")],
+            researcher=[calls(use("contract_ask", "r1")),
+                        calls(use("write_file", "r2", path="late.txt", content="x")),
+                        says("Done.")],
+        )
+        asked: list[str] = []
+
+        async def answer(request: UserInputRequest) -> str:
+            asked.append(request.request_id)
+            return "yes"
+
+        crew.answer_with(answer)
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        assert asked == []
+        read = crew.results_read("researcher")
+        assert "UserInputUnavailable" in read["r1"] and '"yes"' not in read["r1"]
+        assert not (project / "late.txt").exists()
+        assert "denied" in read["r2"].lower() or "no rule" in read["r2"].lower()
+        assert crew.records()[0].status == RUN_COMPLETED
+
+
+class TestABackgroundTreesOwnLimit:
+    """``max_runs_per_turn`` holds inside a background run's own span: the
+    start took the turn's one run, and the tree it works then starts its own."""
+
+    async def test_a_run_past_the_limit_in_a_background_tree_is_refused(self, make_crew):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("middle",)),
+             agent("middle", sub_agents=("leaf",), background=True),
+             agent("leaf")],
+            subagents=SubAgentPolicy(max_runs_per_turn=1),
+            coordinator=[calls(delegate("middle", "Plan X.", "c1")), says("Started.")],
+            middle=[calls(delegate("leaf", "One.", "m1")), calls(delegate("leaf", "Two.", "m2")),
+                    says("Planned.")],
+            leaf=[says("1."), says("2.")],
+        )
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        assert [r.ref.run for r in crew.records()] == ["middle-1#1", "leaf-1#1"]
+        refused = json.loads(crew.results_read("middle")["m2"])
+        assert refused["success"] is False
+        assert refused["error"] == RUNS_PER_TURN_ERROR.format(limit=1)
+
+
+class TestTheManagerIsToldABackgroundRunsEnd:
+    """The manager is told each background run's envelope as it ends (the
+    wiring of ``_background_ended``)."""
+
+    async def test_it_sees_the_envelope_as_the_run_ends(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[says("X is 42.")],
+        )
+        delegations = crew.manager._delegations
+        real = delegations._background_ended
+        assert real == crew.manager._background_ended
+        seen: list[tuple[Any, str]] = []
+
+        def spy(conversation: Any, delegated: Any) -> None:
+            seen.append((conversation, delegated.result["status"]))
+            real(conversation, delegated)
+
+        delegations._background_ended = spy
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        assert seen == [(crew.conversation, RUN_COMPLETED)]
+
+
+class TestAReleaseCancelledWhileItInterrupts:
+    async def test_a_cancel_of_the_wait_still_releases_and_the_run_ends_interrupted(
+        self, make_crew
+    ):
+        STUBBORN.update(started=asyncio.Event(), took=asyncio.Event(), go=asyncio.Event())
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_stubborn,), background=True)],
+            store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_stubborn", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(STUBBORN["started"].wait(), 10)
+
+        with capture_logs() as logs:
+            cleaning = asyncio.create_task(crew.manager.cleanup())
+            await asyncio.wait_for(STUBBORN["took"].wait(), 10)  # the interrupt is waiting
+            cleaning.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cleaning
+            STUBBORN["go"].set()
+            await until(lambda: not crew.background())
+            await asyncio.sleep(0.1)
+
+        assert not crew.manager.is_initialized
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_INTERRUPTED),
+        ]
+        # The run ended after the store was detached (the cancel stopped only the
+        # wait): its record could not be written, and that is all that was said.
+        assert [log["event"] for log in logs if log["log_level"] in ("warning", "error")] == [
+            "subagent_records_not_saved",
+        ]
+
+
+class TestAHandOverEndsBackgroundRunsFirst:
+    async def test_the_old_managers_runs_end_interrupted_before_the_services_move(
+        self, make_crew
+    ):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        new = make_crew(background_team(), store="sqlite")
+        loan = crew.manager.lend_services()
+        await new.manager.initialize_services(services=loan)
+
+        await crew.manager.give_services(loan)
+
+        # Ended by the give itself, not by the old manager's release after it.
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_INTERRUPTED),
+        ]
+        assert not crew.background()
+
+    async def test_a_switch_from_adk_to_deep_agents_ends_them_too(
+        self, make_crew, backend, monkeypatch
+    ):
+        """A real backend switch hands the services to a manager of the other backend."""
+        if backend != "adk":
+            pytest.skip("the one case runs from ADK")
+        pytest.importorskip("deepagents")
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        scripts = {config.name: [] for config in background_team()}
+        scripts[SIDE_CALLS] = scripts[SUMMARIES] = []
+        new = _deepagents_crew(background_team(), scripts, monkeypatch, None, "sqlite", None)
+        try:
+            loan = crew.manager.lend_services()
+            await new.manager.initialize_services(services=loan)
+
+            await crew.manager.give_services(loan)
+
+            assert [(r.ref.run, r.status) for r in crew.records()] == [
+                ("researcher-1#1", RUN_INTERRUPTED),
+            ]
+        finally:
+            await new.manager.cleanup()
+

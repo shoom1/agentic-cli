@@ -631,9 +631,10 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
 
         Raises:
             AgentGraphError: A delegating agent's own tools include one named
-                ``task``, its delegation tool's name, or, with ``follow_ups``,
-                one named like one of the parent's other tools (its MCP tools,
-                known only once they connect, excepted).
+                ``task``, its delegation tool's name, or, with ``follow_ups`` (or
+                for a root that may start a background run), one named like one
+                of the parent's other tools (its MCP tools, known only once
+                they connect, excepted).
         """
         built = build_adk_model(
             model if model is not None else self._resolved_models[config.name],

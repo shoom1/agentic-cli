@@ -743,8 +743,15 @@ class BaseWorkflowManager(ABC):
         marked here as ``_user_ran`` does; the next turn that writes (a
         notice, ``tell_root``) writes it into the conversation's state.
         """
-        if conversation is None:
-            return
+        if conversation is not None:
+            self._mark_outside(conversation, delegated)
+
+    def _mark_outside(self, conversation: SessionRef, delegated: Delegated) -> None:
+        """Mark ``conversation`` with each tool name a run's end state carries.
+
+        The one rule for what counts as an outside-content mark in a run's
+        final state: a non-empty text value (a user's run, a background run).
+        """
         for value in delegated.state.values():
             if isinstance(value, str) and value:
                 self._outside_marks.mark(conversation, value)
@@ -1261,9 +1268,7 @@ class BaseWorkflowManager(ABC):
         once, as the run ends, in the tool-output folder under the
         instance's name.
         """
-        for value in delegated.state.values():
-            if isinstance(value, str) and value:
-                self._outside_marks.mark(ref, value)
+        self._mark_outside(ref, delegated)
         self._instance_results[(ref, instance)] = self._capped(instance, dict(delegated.result))
 
     def _capped(self, instance: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -2524,7 +2529,9 @@ class BaseWorkflowManager(ABC):
 
         Takes this manager's lifecycle lock and then its turn lock (so it
         waits for a running turn), then the borrower's lifecycle lock (so no
-        initialization of it runs meanwhile). The borrower owns them from
+        initialization of it runs meanwhile), and ends this manager's
+        background sub-agent runs ``interrupted``, as its release does, before
+        anything moves. The borrower owns them from
         here on and closes them when it releases; this manager's release
         drops them unclosed. What each holds of its owner moves to the
         borrower (``ServiceSpec.rebind``): the permission engine asks through
@@ -2576,6 +2583,12 @@ class BaseWorkflowManager(ABC):
                             f"{type(self).__name__} released {', '.join(lost)} while "
                             "they were lent: they are closed."
                         )
+                    # Its background runs end first, as a release ends them: they
+                    # are this manager's, and the engine is about to ask through
+                    # the borrower, which knows nothing of their conversations.
+                    delegations = self.__dict__.get("_delegations_made")
+                    if delegations is not None:
+                        await delegations.interrupt_background(wait=BACKGROUND_RELEASE_WAIT)
                     self._service_set.give(moving)
                     borrower._service_set.adopt(moving)
                     rebind_services(moving, self, borrower)

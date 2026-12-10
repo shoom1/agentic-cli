@@ -4047,6 +4047,10 @@ class TestABackgroundStart:
             ("researcher-2", RUN_RUNNING), ("researcher-2", RUN_COMPLETED),
         ]
         assert made.background_slots(CONVERSATION).free == 1
+        # The run that took the last slot at its start never waited for one.
+        assert kept(made, "researcher-1#1") == [
+            ("researcher-1", RUN_STARTED), ("researcher-1", RUN_COMPLETED),
+        ]
 
     async def test_a_sub_agents_delegation_to_it_is_blocking(self):
         hook, asked = answering()
@@ -4065,19 +4069,52 @@ class TestABackgroundStart:
 
     async def test_its_end_is_told_once_recorded(self):
         runs = AgentRuns()
-        told: list[tuple[SessionRef | None, str | None, str]] = []
+        told: list[tuple[Any, ...]] = []
         made = delegations(answering()[0], runs=runs, types=IN_BACKGROUND)
-        made.on_background_end(
-            lambda conversation, ref: told.append(
-                (conversation, ref.run, runs.record(conversation, ref.run).status)
-            )
-        )
+
+        def callback(conversation: SessionRef | None, ref: RunRef) -> None:
+            # What the app's callback finds: the run settled, not half ended.
+            told.append((
+                conversation, ref.run, runs.record(conversation, ref.run).status,
+                made.background_tree(conversation),
+                made.background_slots(conversation).free,
+                made.run_events(conversation, ref.run).ended,
+            ))
+
+        made.on_background_end(callback)
 
         turn = Turn(lambda: made.delegate(request()))
         await asyncio.wait_for(turn.task, 5)
         await until(lambda: not made.background_tree(CONVERSATION))
 
-        assert told == [(CONVERSATION, "researcher-1#1", RUN_COMPLETED)]
+        assert told == [
+            (CONVERSATION, "researcher-1#1", RUN_COMPLETED, frozenset(), 4, True),
+        ]
+
+    async def test_the_users_start_of_a_background_type_is_blocking(self):
+        runs = AgentRuns()
+        made = delegations(answering()[0], runs=runs, types=IN_BACKGROUND)
+
+        turn = Turn(lambda: made.start(start_request(started_by="user", call_id=None)))
+        await asyncio.wait_for(turn.task, 5)
+
+        assert turn.result.result["status"] == RUN_COMPLETED
+        assert [(r.mode, r.status) for r in runs.records(CONVERSATION)] == [
+            (BLOCKING, RUN_COMPLETED),
+        ]
+        assert made.background_tree(CONVERSATION) == frozenset()
+
+    async def test_a_raising_context_hook_leaks_no_slot(self):
+        def broken() -> None:
+            raise RuntimeError("the manager's context broke")
+
+        made = delegations(answering()[0], types=IN_BACKGROUND, background_context=broken)
+
+        turn = Turn(lambda: made.delegate(request()))
+        with pytest.raises(RuntimeError, match="context broke"):
+            await asyncio.wait_for(turn.task, 5)
+
+        assert made.background_slots(CONVERSATION).free == 4
 
     async def test_a_failing_end_callback_is_logged_and_the_run_still_ends(self):
         from structlog.testing import capture_logs
@@ -4207,13 +4244,16 @@ class TestInterruptingBackgroundRuns:
         from structlog.testing import capture_logs
 
         took_one = asyncio.Event()
+        let_go = asyncio.Event()
 
         async def hook(run: AgentRun) -> RunAnswer:
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 took_one.set()
-                await asyncio.Event().wait()  # takes one cancel and goes on
+                # Takes one cancel and goes on, bounded: a regression that
+                # never cancels it again fails here instead of hanging.
+                await asyncio.wait_for(let_go.wait(), 5)
             return RunAnswer(text="never")
 
         runs = AgentRuns()
@@ -4231,6 +4271,23 @@ class TestInterruptingBackgroundRuns:
                 if log["event"] == "background_run_outlived_release"] == [("researcher-1#1", 0.05)]
         await until(lambda: not made.background_tree(CONVERSATION))
         assert [r.status for r in runs.records(CONVERSATION)] == [RUN_INTERRUPTED]
+
+    async def test_a_run_whose_task_had_finished_is_not_counted(self):
+        hook = Holding()
+        runs = AgentRuns()
+        made = delegations(hook, runs=runs, types=IN_BACKGROUND)
+        turn = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(turn.task, 5)
+        await until(lambda: hook.working == ["researcher-1"])
+        (entry,) = made._background.values()
+
+        hook.go["researcher-1"].set()
+        await until(entry.inner.done)  # its task is over; its owner has not recorded it yet
+        interrupted = await made.interrupt_background(CONVERSATION, wait=5)
+
+        assert interrupted == []
+        await until(lambda: not made.background_tree(CONVERSATION))
+        assert [r.status for r in runs.records(CONVERSATION)] == [RUN_COMPLETED]
 
 
 class TestTheEndOfABackgroundRun:
@@ -4255,6 +4312,32 @@ class TestTheEndOfABackgroundRun:
             ("manager", CONVERSATION, RUN_COMPLETED, {"outside_content": "web_fetch"}),
             ("app", CONVERSATION, "researcher-1#1"),
         ]
+
+    async def test_a_failing_manager_hook_leaves_the_apps_callback_told(self):
+        from structlog.testing import capture_logs
+
+        told: list[str | None] = []
+
+        def broken(conversation: SessionRef | None, delegated: Any) -> None:
+            raise RuntimeError("the manager's hook broke")
+
+        made = delegations(
+            answering()[0], types=IN_BACKGROUND, background_ended=broken,
+        )
+        made.on_background_end(lambda conversation, ref: told.append(ref.run))
+
+        with capture_logs() as logs:
+            turn = Turn(lambda: made.delegate(request()))
+            await asyncio.wait_for(turn.task, 5)
+            await until(lambda: not made.background_tree(CONVERSATION))
+            await asyncio.sleep(0)
+
+        assert told == ["researcher-1#1"]
+        (failed,) = [
+            log for log in logs
+            if log["event"] == "background_ended_failed" and log["log_level"] == "warning"
+        ]
+        assert failed["run"] == "researcher-1#1"
 
 
 class TestABackgroundTypeASkillStarts:

@@ -609,12 +609,11 @@ class _Working:
 @dataclass
 class _Background:
     """A background run while it works: the task that owns it (``_own``), the
-    run's own task (what an interrupt cancels) and its events."""
+    run's own task (what an interrupt cancels)."""
 
     ref: RunRef
     owner: asyncio.Task[None]
     inner: asyncio.Task[RunAnswer]
-    events: RunEvents
 
 
 #: The run at work in this task (``_in_run`` sets it in the run's own task,
@@ -838,11 +837,14 @@ class Delegations:
         and its task cancelled once more; this does not wait for it again.
 
         Returns:
-            The runs it interrupted, in the order they started.
+            The runs it interrupted (not one whose task had finished when the
+            cancel came), in the order they started.
         """
+        # A run whose own task is over already (its owner has yet to record it)
+        # is not interrupted: it ended as it went.
         chosen = [
             entry for (owner, _), entry in self._background.items()
-            if conversation is None or owner == conversation
+            if (conversation is None or owner == conversation) and not entry.inner.done()
         ]
         if not chosen:
             return []
@@ -1960,8 +1962,7 @@ class Delegations:
         (``interrupt_background``).
         """
         pool = self.background_slots(conversation)
-        slot = pool.try_acquire()
-        held = [slot] if slot is not None else []
+        held: list[Slot] = []
         events = RunEvents()
         events.report(started)
         self._run_events[(conversation, ref.instance)] = (ref.run or "", events)
@@ -1970,13 +1971,18 @@ class Delegations:
         control, inner, ended = self._launch(
             ref, config, conversation, call_id, context=context.copy(), held=held, **run
         )
+        # Taken last, still before anything else runs: a hook above that raised
+        # leaks no slot. The run's task takes it when it first runs.
+        slot = pool.try_acquire()
+        if slot is not None:
+            held.append(slot)
         owner = asyncio.create_task(
             self._own(ref, call_id, conversation, inner, control, ended, held, events, scope),
             name=f"background run {ref.run}",
             context=context,
         )
         owner.add_done_callback(functools.partial(_owner_done, ref))
-        self._background[(conversation, ref.run or "")] = _Background(ref, owner, inner, events)
+        self._background[(conversation, ref.run or "")] = _Background(ref, owner, inner)
         logger.info("subagent_background_started", run=ref.run, queued=slot is None)
         result: dict[str, Any] = {
             "success": True, "agent": ref.instance, "run": ref.run, "status": RUN_RUNNING,
@@ -2041,7 +2047,14 @@ class Delegations:
             events.close()
             close_turn_scope(scope)
         if self._background_ended is not None:
-            self._background_ended(conversation, delegated)
+            try:
+                self._background_ended(conversation, delegated)
+            except Exception as error:  # noqa: BLE001 - the app's callback is told all the same
+                logger.warning(
+                    "background_ended_failed", run=ref.run,
+                    error=truncate(f"{type(error).__name__}: {error}", _MAX_LOGGED_ERROR),
+                )
+                logger.debug("background_ended_failed", exc_info=error)
         callback = self._on_background_end
         if callback is not None:
             try:
