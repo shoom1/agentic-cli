@@ -840,22 +840,23 @@ class Delegations:
             The runs it interrupted (not one whose task had finished when the
             cancel came), in the order they started.
         """
-        # A run whose own task is over already (its owner has yet to record it)
-        # is not interrupted: it ended as it went.
-        chosen = [
+        working = [
             entry for (owner, _), entry in self._background.items()
-            if (conversation is None or owner == conversation) and not entry.inner.done()
+            if conversation is None or owner == conversation
         ]
-        if not chosen:
+        if not working:
             return []
-        for entry in chosen:
+        # A run whose own task is over already (its owner has yet to record
+        # it) is waited for but not interrupted: it ended as it went.
+        stopping = [entry for entry in working if not entry.inner.done()]
+        for entry in stopping:
             entry.inner.cancel()
-        _, pending = await asyncio.wait([entry.owner for entry in chosen], timeout=wait)
-        for entry in chosen:
+        _, pending = await asyncio.wait([entry.owner for entry in working], timeout=wait)
+        for entry in working:
             if entry.owner in pending:
                 logger.warning("background_run_outlived_release", run=entry.ref.run, wait=wait)
                 entry.inner.cancel()
-        return [entry.ref for entry in chosen]
+        return [entry.ref for entry in stopping]
 
     @property
     def types(self) -> Mapping[str, AgentConfig]:

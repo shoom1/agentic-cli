@@ -9304,7 +9304,9 @@ class TestAReleaseCancelledWhileItInterrupts:
                 await cleaning
             STUBBORN["go"].set()
             await until(lambda: not crew.background())
-            await asyncio.sleep(0.1)
+            await until(lambda: any(
+                log["event"] == "subagent_records_not_saved" for log in logs
+            ))
 
         assert not crew.manager.is_initialized
         assert [(r.ref.run, r.status) for r in crew.records()] == [
@@ -9340,32 +9342,69 @@ class TestAHandOverEndsBackgroundRunsFirst:
         ]
         assert not crew.background()
 
-    async def test_a_switch_from_adk_to_deep_agents_ends_them_too(
-        self, make_crew, backend, monkeypatch
+    async def test_a_cancel_during_the_hand_over_ends_them_and_keeps_the_services(
+        self, make_crew
     ):
-        """A real backend switch hands the services to a manager of the other backend."""
-        if backend != "adk":
-            pytest.skip("the one case runs from ADK")
-        pytest.importorskip("deepagents")
+        STUBBORN.update(started=asyncio.Event(), took=asyncio.Event(), go=asyncio.Event())
         crew = make_crew(
-            background_team(), store="sqlite",
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_stubborn,), background=True)],
+            store="sqlite",
             coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
-            researcher=[calls(use("contract_hold", "r1")), says("[never asked]")],
+            researcher=[calls(use("contract_stubborn", "r1")), says("[never asked]")],
         )
         await asyncio.wait_for(crew.turn(), 10)
-        await asyncio.wait_for(HELD["started"].wait(), 10)
+        await asyncio.wait_for(STUBBORN["started"].wait(), 10)
+        new = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_stubborn,), background=True)],
+            store="sqlite",
+        )
+        loan = crew.manager.lend_services()
+        await new.manager.initialize_services(services=loan)
+
+        giving = asyncio.create_task(crew.manager.give_services(loan))
+        await asyncio.wait_for(STUBBORN["took"].wait(), 10)  # the interrupt is waiting
+        giving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await giving
+        STUBBORN["go"].set()
+        await until(lambda: not crew.background())
+
+        # The interrupt finished: the run's end is recorded, and the switch did not happen.
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_INTERRUPTED),
+        ]
+        assert loan.given is False
+        assert all(crew.manager._service_set.owns(key, svc) for key, svc in loan.services.items())
+
+    async def test_a_switch_from_adk_to_deep_agents_ends_them_too(self, project, monkeypatch):
+        """A real backend switch hands the services to a manager of the other backend."""
+        pytest.importorskip("deepagents")
+        SEEN.clear()
+        HELD["started"], HELD["go"] = asyncio.Event(), asyncio.Event()
         scripts = {config.name: [] for config in background_team()}
         scripts[SIDE_CALLS] = scripts[SUMMARIES] = []
+        old = _adk_crew(
+            background_team(),
+            {**scripts,
+             "coordinator": [calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+             "researcher": [calls(use("contract_hold", "r1")), says("[never asked]")]},
+            monkeypatch, None, "sqlite", None,
+        )
+        old.manager.session_id = SESSION
         new = _deepagents_crew(background_team(), scripts, monkeypatch, None, "sqlite", None)
         try:
-            loan = crew.manager.lend_services()
+            await asyncio.wait_for(old.turn(), 10)
+            await asyncio.wait_for(HELD["started"].wait(), 10)
+            loan = old.manager.lend_services()
             await new.manager.initialize_services(services=loan)
 
-            await crew.manager.give_services(loan)
+            await old.manager.give_services(loan)
 
-            assert [(r.ref.run, r.status) for r in crew.records()] == [
+            assert [(r.ref.run, r.status) for r in old.records()] == [
                 ("researcher-1#1", RUN_INTERRUPTED),
             ]
         finally:
             await new.manager.cleanup()
-
+            await old.manager.cleanup()

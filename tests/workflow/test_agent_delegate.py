@@ -4286,7 +4286,8 @@ class TestInterruptingBackgroundRuns:
         interrupted = await made.interrupt_background(CONVERSATION, wait=5)
 
         assert interrupted == []
-        await until(lambda: not made.background_tree(CONVERSATION))
+        # Waited for all the same: its end is recorded as the call returns.
+        assert made.background_tree(CONVERSATION) == frozenset()
         assert [r.status for r in runs.records(CONVERSATION)] == [RUN_COMPLETED]
 
 
