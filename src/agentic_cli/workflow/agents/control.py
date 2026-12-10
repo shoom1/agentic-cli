@@ -8,7 +8,11 @@ the run's own task, and hands it to the backend's hook as
 - ``cancel(by=, error=)`` cancels the run's task: its parent's stop, the
   user's, or a limit's. The first cancel wins, and a run that has ended is
   not cancelled, nor one whose hook said its work has ended (``finish``)
-  while it still reads back what the run did. The hook, handling the
+  while it still reads back what the run did. A cancel that comes while
+  the task goes through another waits for it: made once the task works on
+  with no cancel left (the other a brief one of its own work's, a timeout
+  around a call that withdraws it), never while it unwinds (the turn's).
+  The hook, handling the
   ``CancelledError`` in the run's task, asks ``own_cancel`` whether it is
   the run's own: then it stops the run as a stopped turn's run stops and
   returns what it has, and the run ends ``cancelled``; any other cancel
@@ -91,6 +95,9 @@ def configured_tool_names(tools: Iterable[Any]) -> frozenset[str]:
 
 #: Who cancels a run at one of its limits.
 LIMIT = "limit"
+#: How often a cancel waiting for the run's task to get through another
+#: (``RunControl._rearm``) looks again, in seconds.
+REARM_EVERY = 0.05
 #: What stopped a run, as a call it left at its prompt is told.
 PARENT_CAUSE = "its parent"
 TIME_LIMIT_CAUSE = "its time limit"
@@ -164,8 +171,11 @@ class RunControl:
         """Cancel the run's task: ``by`` its parent, the user or a limit, for ``error``.
 
         Does nothing once the run is cancelled (the first cancel wins), its
-        task has ended or its work has (``finish``), and cancels no task its
-        turn is cancelling already (the run ends as the turn's).
+        task has ended or its work has (``finish``). A task going through
+        another cancel is cancelled once it works on with none left: after a
+        timeout of its own work withdrew its cancel, the run is stopped as
+        asked; one its turn unwinds (Ctrl+C) never is (one more cancel would
+        cut its cleanup short), and the run ends as the turn's.
 
         Raises:
             ValueError: ``by`` is not ``parent``, ``user`` or ``limit``.
@@ -233,11 +243,31 @@ class RunControl:
     def _cancel_task(self) -> None:
         assert self._task is not None
         if self._task.cancelling():
-            # Its turn is unwinding it already (Ctrl+C): one more cancel
-            # would cut its cleanup short, and the run is the turn's.
+            # It is going through another cancel: the turn's (Ctrl+C), whose
+            # cleanup one more would cut short, or a brief one of its own
+            # work's, after which it works on. Made once it does.
+            asyncio.get_running_loop().call_soon(self._rearm)
             return
         self._cancelled_task = True
         self._task.cancel()
+
+    def _rearm(self) -> None:
+        """Make the cancel a task going through another one made way for.
+
+        Looked at after the step in which the task took the cancel it was
+        going through (a timeout withdraws its own as it exits, in that
+        step), then every ``REARM_EVERY`` while it still goes through one (a
+        timeout whose block awaits its cleanup first, or the turn's, which
+        unwinds it to its end). Nothing once the task or the run's work has
+        ended.
+        """
+        task = self._task
+        if task is None or task.done() or self._finished:
+            return
+        if task.cancelling():
+            asyncio.get_running_loop().call_later(REARM_EVERY, self._rearm)
+            return
+        self._cancel_task()
 
     # -- the limits at its model calls -------------------------------------------
 

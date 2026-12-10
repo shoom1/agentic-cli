@@ -10122,3 +10122,58 @@ class TestABackgroundRunAsksTheUser:
         assert order == ["turn", "background"]
         assert (project / "x.txt").read_text() == "42"
         assert crew.records()[0].status == RUN_COMPLETED
+
+
+# -- a cancel the run's work takes back: a limit's made after it, a question's slot back ------
+
+
+class TestALimitDuringABriefCancelOfTheRunsTask:
+    """A limit that fires while the run's own task goes through a brief cancel
+    of its own work (a timeout around a call, which its exit withdraws) stops
+    the run once that cancel is withdrawn: the run ends cancelled by its limit
+    and makes no model call after it. Before, the limit's cancel was lost
+    there, and the run worked on to its end. A tool runs in a task of its own
+    on both backends, so here the backend's hook (``_run_agent``, in the run's
+    task) is what times out, at its start."""
+
+    async def test_the_run_ends_cancelled_by_its_limit(self, make_crew, monkeypatch):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_lookup,))],
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Done.")],
+            researcher=[calls(use("contract_lookup", "r1", q="X")), says("X is 42.")],
+        )
+        delegations = crew.manager._delegations
+        hook = delegations._hook
+        withdrawn: list[int] = []
+
+        async def timed_out_first(run: Any) -> Any:
+            """The hook, after a timeout of its own that fires in its time limit's tick."""
+            loop = asyncio.get_running_loop()
+            try:
+                async with asyncio.timeout(0):
+                    loop.call_soon(functools.partial(
+                        run.control.cancel, by="limit", error=TIME_LIMIT_ERROR,
+                    ))
+                    await asyncio.Event().wait()
+            except TimeoutError:
+                withdrawn.append(asyncio.current_task().cancelling())
+            return await hook(run)
+
+        monkeypatch.setattr(delegations, "_hook", timed_out_first)
+        with no_blocking_calls():
+            events = await asyncio.wait_for(crew.turn(), 20)
+
+        assert crew.requests("researcher") == 0
+        assert withdrawn == [0]
+        assert envelope_read(crew.results_read("coordinator")["c1"]) == {
+            "success": False, "agent": "researcher-1", "run": "researcher-1#1",
+            "status": RUN_CANCELLED, "partial": False, "result": "",
+            "error": TIME_LIMIT_ERROR, "cancelled_by": "limit",
+        }
+        (record,) = crew.records()
+        assert (record.status, record.cancelled_by, record.error) == (
+            RUN_CANCELLED, "limit", TIME_LIMIT_ERROR
+        )
+        assert [e.metadata["status"] for e in runs_of(events)] == [RUN_STARTED, RUN_CANCELLED]
+        assert [e for e in events if e.type is EventType.ERROR] == []
