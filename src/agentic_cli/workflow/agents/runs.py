@@ -171,6 +171,10 @@ class RunRecord:
         tasks: Its own last task list (the state tools' list of dicts).
         input: A follow-up's message as written; ``""`` for a first run,
             whose input is its brief.
+        told: Whether the root was told of its end: None for a blocking run
+            (its caller read its envelope) and a background run still
+            working; False once a background run has ended and no notice
+            told it yet; True once one did (``mark_told``).
     """
 
     ref: RunRef
@@ -190,6 +194,7 @@ class RunRecord:
     plan: str = ""
     tasks: list[dict[str, Any]] = field(default_factory=list)
     input: str = ""
+    told: bool | None = None
 
 
 @dataclass
@@ -455,6 +460,7 @@ class AgentRuns:
         record.usage = dict(metadata.get("usage") or {})
         record.cancelled_by = metadata.get("cancelled_by")
         record.plan, record.tasks = own_plan_and_tasks(metadata)
+        _untold_at_end(record)
         self._number_end(conversation, ref.run)
         instance = self._instance_of(conversation, ref, metadata)
         if ref.run not in instance.runs:
@@ -483,6 +489,21 @@ class AgentRuns:
         found = [r for r in records.values() if r.ref.instance == run_or_instance]
         return found[-1] if found else None
 
+    def mark_told(self, conversation: SessionRef | None, runs: Collection[str]) -> None:
+        """Mark each of ``runs`` (run ids) of ``conversation`` told, once its notice tells the root.
+
+        Only an ended background run not told yet changes; any other is left
+        alone. The records' change is told once, when any changed.
+        """
+        changed = False
+        for run in runs:
+            record = self._records.get(conversation, {}).get(run)
+            if record is not None and record.told is False:
+                record.told = True
+                changed = True
+        if changed:
+            self._changed(conversation)
+
     def interrupt_open(
         self,
         conversation: SessionRef | None,
@@ -505,6 +526,7 @@ class AgentRuns:
             if record.status not in RUN_END_STATUSES and (record.ref.run or "") not in spare:
                 record.status = RUN_INTERRUPTED
                 record.ended = now
+                _untold_at_end(record)
                 self._number_end(conversation, record.ref.run or "")
                 known = self._instances.get(conversation, {}).get(record.ref.instance)
                 if known is not None and known.status == INSTANCE_RUNNING:
@@ -584,6 +606,7 @@ class AgentRuns:
                     record.status = RUN_INTERRUPTED
                     record.error = INTERRUPTED_ERROR
                     record.ended = max(record.started, saved)
+                    _untold_at_end(record)
                     interrupted.append(record.ref.run or "")
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"Sub-agent records that do not read: {error}") from None
@@ -709,11 +732,18 @@ def _run_value(record: RunRecord, end: int) -> dict[str, Any]:
         # An app's tool may write any value in a task: kept as JSON says it.
         "tasks": json.loads(json.dumps(record.tasks, default=str)),
         "input": record.input,
+        "told": record.told,
         "end": end,
     }
 
 
 _NONE = type(None)
+
+
+def _untold_at_end(record: RunRecord) -> None:
+    """A background run that ended and was not told yet: its notice is due."""
+    if record.mode == BACKGROUND and record.told is None:
+        record.told = False
 
 
 def _get(value: Mapping[str, Any], name: str, *kinds: type) -> Any:
@@ -825,4 +855,6 @@ def _run_from(value: Any) -> RunRecord:
         plan=_get(value, "plan", str),
         tasks=[dict(task) for task in tasks],
         input=_get(value, "input", str),
+        # Written since background runs' notices: missing in older records.
+        told=_get_new(value, "told", bool, _NONE),
     )
