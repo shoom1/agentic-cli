@@ -1585,10 +1585,25 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   `stop_agent` and `check_agents` and its roster without `follow_ups`: a
   message to an idle background instance starts its next run in the
   background too, and a skill whose type runs there answers `load_skill`
-  with the start result. A background run's questions and permission prompts
-  reach no one yet (a question fails, a prompt is denied). A release (a model
-  switch, a backend switch, closing the app) ends it `interrupted`, waiting up
-  to 5 seconds, and it can be continued. Its end reaches the main agent in a
+  with the start result. A background run's question or permission prompt
+  waits (the run `input_required`, the status bar saying `agents: 1 needs
+  you`) until you can be asked: at once when the conversation is open, no
+  turn runs and the input line is empty, else when the turn ends or the line
+  is sent; in that sub-agent's view, at once. The dialog is titled for it
+  (`researcher-2 · Permission`, `researcher-2 asks`), and Esc denies that one
+  call (a question gets an empty answer) and the run goes on. A program
+  answers them with the manager's `set_background_input(ask, ready=...)`
+  (provisional; without one a question fails and a prompt is denied).
+  `/agent <id>` of a working background sub-agent shows its run in the view
+  as it goes: Ctrl+C stops showing it, not the run, `/back` leaves at once,
+  and `/agent stop <id>` stops the run. `/new` and `/resume` leave background
+  runs working and the conversation held, so no other process opens it,
+  until the last ends; on the memory store, which keeps one conversation,
+  `/new` stops them ("Stopped 1 background sub-agent of the conversation you
+  left: the memory store keeps one conversation."). A release (a model
+  switch, a backend switch, closing the app, with a question waiting too)
+  ends it `interrupted`, waiting up to 5 seconds, and it can be continued.
+  Its end reaches the main agent in a
   notice: as soon as the conversation is open and idle (no turn running, no
   sub-agent's view open, the input line empty), also while the app waits at
   the prompt, else when the turn ends, the CLI runs one notice turn for every
@@ -1888,7 +1903,11 @@ The HITL input callback is **context-local**: `set_input_callback()` binds it
 for the calling context (and any task started from it), so two consumers of one
 manager cannot capture each other's prompts. It answers only inside its turn: a
 task a turn started that asks after the turn ended gets `UserInputUnavailable`,
-so its question goes unanswered and its permission prompt is denied.
+so its question goes unanswered and its permission prompt is denied. A
+background sub-agent's requests go to the app's background approver
+(`set_background_input`) instead: each waits before the permission engine's
+prompt lock until the app says the user can be asked, so a running turn's own
+prompts are asked first and that turn can end; a turn's own never wait.
 
 `WorkflowController` exposes a derived `WorkflowState`
 (`uninitialized`/`initializing`/`ready`/`failed`/`closed`) that never reports
