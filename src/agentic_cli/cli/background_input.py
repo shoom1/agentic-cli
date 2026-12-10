@@ -123,8 +123,10 @@ class BackgroundInput:
                 logger.info("background_request_withdrawn", request_id=request.request_id)
             finally:
                 self._shown -= 1
-                # What ended while the dialog showed is told now.
+                # What ended while the dialog showed is told now, and the
+                # request that waited for it is asked.
                 app._background_notices.due()
+                self.wake()
         # Nobody can answer now: the run waits for the release that interrupts it.
         await asyncio.get_running_loop().create_future()
         raise AssertionError("unreachable: only a cancel ends the wait")  # pragma: no cover

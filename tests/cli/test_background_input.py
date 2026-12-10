@@ -21,12 +21,14 @@ from agentic_cli.workflow.agents import RUN_COMPLETED, RUN_INPUT_REQUIRED, RUN_I
 from agentic_cli.workflow.events import UserInputRequest
 from agentic_cli.workflow.permissions.prompt import ALLOW_ONCE_CHOICE
 from tests.cli.test_background_notices import app_on, quiet_app, said  # noqa: F401 - fixture
+from tests.cli.test_resume_at_startup import Session, app_with, manager  # noqa: F401 - fixtures
 from tests.loop_guard import no_blocking_calls
 from tests.workflow.test_subagents_contract import (  # noqa: F401 - fixtures
     HELD,
     agent,
     asking_background_team,
     backend,
+    contract_block,
     contract_hold,
     calls,
     delegate,
@@ -430,6 +432,114 @@ class TestANoticeWaitsForTheDialog:
             await asyncio.wait_for(app._background_notices.settled(), 10)
 
         assert said(app.session, "add_response")[-1] in ("Noted.", "Noted again.")
+
+
+def writer_team() -> list:
+    """A coordinator and two background types: the researcher writes X and
+    then blocks, the writer holds first."""
+    return [agent("coordinator", sub_agents=("researcher", "writer")),
+            agent("researcher", tools=("write_file", contract_block), background=True),
+            agent("writer", tools=("write_file", contract_hold), background=True)]
+
+
+def both() -> list:
+    return [calls(delegate("researcher", "Write X, then block.", "c1"),
+                  delegate("writer", "Hold, then go on.", "c2")),
+            says("Started two."), says("Noted.")]
+
+
+class TestWhenADialogCloses:
+    """No tick comes in these tests: closing the dialog is the moment."""
+
+    async def test_a_run_that_ended_meanwhile_is_told(self, make_crew):
+        crew = make_crew(
+            writer_team(),
+            coordinator=both(),
+            researcher=[calls(use("write_file", "r1", path="x.txt", content="1")),
+                        calls(use("contract_block", "r2"))],
+            writer=[calls(use("contract_hold", "w1")), says("Held.")],
+        )
+        app = await app_on(crew)
+        gate = asyncio.get_running_loop().create_future()
+        dialogs: list[str] = []
+
+        async def dropdown_dialog(**kwargs):
+            dialogs.append(kwargs["text"])
+            await gate
+            return ALLOW_ONCE_CHOICE
+
+        app.session.dropdown_dialog.side_effect = dropdown_dialog
+        async with app._background_notices.running(), app._background_input.running():
+            await app.process_input("Go.")
+            await until(lambda: len(dialogs) == 1)  # researcher-1's, on screen
+            HELD["go"].set()
+            await until(lambda: crew.records()[1].status == RUN_COMPLETED)  # the writer ends
+            await asyncio.sleep(0.05)
+            assert not any(
+                "telling the main agent" in line for line in said(app.session, "add_message")
+            )
+
+            gate.set_result(None)  # answered; researcher-1 then blocks, working on
+
+            await until(lambda: any(
+                "telling the main agent" in line for line in said(app.session, "add_message")
+            ))
+            await asyncio.wait_for(app._background_notices.settled(), 10)
+
+    async def test_the_request_that_waited_for_it_is_asked(self, make_crew, project):
+        crew = make_crew(
+            writer_team(),
+            coordinator=both(),
+            researcher=[calls(use("write_file", "r1", path="x.txt", content="1")),
+                        calls(use("contract_block", "r2"))],
+            writer=[calls(use("contract_hold", "w1")),
+                    calls(use("write_file", "w2", path="y.txt", content="2")),
+                    says("Wrote Y.")],
+        )
+        app = await app_on(crew)
+        gate = asyncio.get_running_loop().create_future()
+        dialogs: list[str] = []
+
+        async def dropdown_dialog(**kwargs):
+            dialogs.append(kwargs["text"])
+            if len(dialogs) == 1:
+                await gate
+            return ALLOW_ONCE_CHOICE
+
+        app.session.dropdown_dialog.side_effect = dropdown_dialog
+        async with app._background_notices.running(), app._background_input.running():
+            await app.process_input("Go.")
+            await until(lambda: len(dialogs) == 1)  # researcher-1's, on screen
+            HELD["go"].set()  # the writer goes on and asks: it waits for the dialog
+            await until(lambda: crew.records()[1].status == RUN_INPUT_REQUIRED)
+            assert len(dialogs) == 1
+
+            gate.set_result(None)
+
+            await until(lambda: len(dialogs) == 2)  # the waiting request, at once
+            await until(lambda: crew.records()[1].status == RUN_COMPLETED)
+            await asyncio.wait_for(app._background_notices.settled(), 10)
+
+        assert (project / "y.txt").read_text() == "2"
+
+
+class TestAskingEndsWithTheRunsPrompt:
+    async def test_asking_has_ended_before_the_exit_waits(self, manager, monkeypatch):
+        app = app_with(Session())
+        seen: list[bool] = []
+
+        async def opening() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                seen.append(app._background_input._running)
+                raise
+
+        monkeypatch.setattr(app, "_open_on_startup", opening)
+
+        await app.run()
+
+        assert seen == [False]
 
 
 class TestAskingEndsWithThePrompt:
