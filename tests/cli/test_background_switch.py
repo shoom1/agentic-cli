@@ -1,0 +1,156 @@
+"""``/new`` and ``/resume`` while background sub-agents work.
+
+A background run lives as long as its manager: ``/new`` and ``/resume`` on
+the same backend leave it working, and its conversation stays held by this
+process (``ConversationLock``) until its last background run ends, so no
+other process opens it meanwhile; ``/resume`` back to it takes that hold
+again, and its notice comes once it ends. On the memory store, which keeps
+one conversation, ``/new`` stops the left conversation's background runs
+(``interrupted``) before it drops it, and says so once.
+
+The app is a real ``BaseCLIApp`` around the shared contract's crew
+(``tests/cli/test_background_notices.py::app_on``), its session a fake.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+
+from agentic_cli.cli.conversation_lock import ConversationLock, Taken
+from agentic_cli.workflow.agents import RUN_INPUT_REQUIRED, RUN_INTERRUPTED
+from tests.cli.test_background_input import shown_while, started_and_held
+from tests.cli.test_background_notices import app_on, quiet_app, said  # noqa: F401 - fixture
+from tests.loop_guard import no_blocking_calls
+from tests.workflow.test_subagents_contract import (  # noqa: F401 - fixtures
+    HELD,
+    SESSION,
+    asking_background_team,
+    backend,
+    calls,
+    delegate,
+    make_crew,
+    project,
+    says,
+    until,
+    use,
+)
+
+#: What ``/new`` on the memory store says of the background runs it stopped.
+STOPPED_ONE = (
+    "Stopped 1 background sub-agent of the conversation you left: "
+    "the memory store keeps one conversation."
+)
+STOPPED_TWO = (
+    "Stopped 2 background sub-agents of the conversation you left: "
+    "the memory store keeps one conversation."
+)
+
+
+def held_elsewhere(app, session_id: str) -> int | None:
+    """Whether another lock (another process's, as this test plays it) is
+    refused ``session_id``'s conversation: the holder's process id, else None
+    (taken and let go at once)."""
+    lock = ConversationLock(app._place().locks)
+    taken = lock.acquire(app._conversation_key(session_id))
+    if isinstance(taken, Taken):
+        lock.abandon(taken)
+        return None
+    return taken
+
+
+class TestNewOnADurableStore:
+    async def test_the_left_conversation_stays_held_until_its_run_ends(self, make_crew):
+        crew, app = await started_and_held(
+            make_crew, store="sqlite", researcher=[calls(use("contract_hold", "r1")), says("X.")],
+        )
+        assert app._hold(SESSION) is None  # held, as the start holds an id it was given
+
+        with no_blocking_calls():
+            new = await app.start_new_session(crew.backend)
+
+        assert app._session_id == new
+        assert held_elsewhere(app, SESSION) == os.getpid()  # still held, by this process
+        assert crew.records()[0].status == "running"  # working on, in the background
+
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+        assert held_elsewhere(app, SESSION) is None
+        assert said(app.session, "add_warning") == []
+
+    async def test_resume_back_takes_its_hold_and_tells_its_notice(self, make_crew):
+        crew, app = await started_and_held(
+            make_crew, store="sqlite", coordinator=[says("X is 42, it says.")],
+            researcher=[calls(use("contract_hold", "r1")), says("X is 42.")],
+        )
+        app._hold(SESSION)
+        await app.start_new_session(crew.backend)
+
+        assert await app.resume_session(SESSION) is True
+
+        assert app._session_id == SESSION
+        assert held_elsewhere(app, SESSION) == os.getpid()
+        async with app._background_notices.running():
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].told)
+            await asyncio.wait_for(app._background_notices.settled(), 10)
+        assert said(app.session, "add_response")[-1] == "X is 42, it says."
+        assert held_elsewhere(app, SESSION) == os.getpid()  # the open one: held
+
+    async def test_its_request_waits_until_it_is_opened_again(self, make_crew, project):
+        crew, app = await started_and_held(make_crew, store="sqlite")
+        shown = shown_while(app)
+        app._hold(SESSION)
+
+        async with app._background_input.running():
+            await app.start_new_session(crew.backend)
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+            app._background_input.wake()
+            assert shown == []  # not the open conversation
+
+            assert await app.resume_session(SESSION) is True
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+        assert (project / "x.txt").read_text() == "42"
+
+
+class TestNewOnTheMemoryStore:
+    async def test_new_stops_the_left_conversations_background_runs(self, make_crew, monkeypatch):
+        crew, app = await started_and_held(make_crew)
+        at_drop: list[list[tuple[str, str]]] = []
+        delete = crew.manager.delete_session
+
+        async def delete_session(session_id, *args, **kwargs):
+            at_drop.append([(r.ref.run, r.status) for r in crew.records()])
+            return await delete(session_id, *args, **kwargs)
+
+        monkeypatch.setattr(crew.manager, "delete_session", delete_session)
+
+        with no_blocking_calls():
+            new = await app.start_new_session(crew.backend)
+
+        assert at_drop == [[("researcher-1#1", RUN_INTERRUPTED)]]  # stopped, then dropped
+        assert not crew.background()
+        assert said(app.session, "add_message")[-1] == (
+            f"New conversation {new}. Previous: {SESSION}, not kept (session_store is memory)."
+        )
+        assert said(app.session, "add_warning") == [STOPPED_ONE]
+
+    async def test_it_counts_them(self, make_crew):
+        crew = make_crew(
+            asking_background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1"),
+                               delegate("researcher", "Find Y.", "c2")), says("Started two.")],
+            researcher=[calls(use("contract_hold", "r1")), calls(use("contract_hold", "r2")),
+                        says("[never asked]"), says("[never asked]")],
+        )
+        app = await app_on(crew)
+        await app.process_input("Find X and Y.")
+        await until(lambda: len(crew.background()) == 2)
+
+        await app.start_new_session(crew.backend)
+
+        assert said(app.session, "add_warning") == [STOPPED_TWO]

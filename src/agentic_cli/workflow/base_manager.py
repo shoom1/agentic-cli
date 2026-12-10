@@ -138,6 +138,7 @@ from agentic_cli.logging import Loggers, bind_context
 if TYPE_CHECKING:
     from agentic_cli.config import BaseSettings
     from agentic_cli.workflow.config import AgentGraph
+    from agentic_cli.workflow.agents.run_events import RunEvents
     from agentic_cli.workflow.context import CompactResult, ContextBudget
     from agentic_cli.memory import MemoryStore, Proposal
     from agentic_cli.memory.kb import KnowledgeBase
@@ -873,6 +874,47 @@ class BaseWorkflowManager(ABC):
         replaces it; None removes it. A callback that raises is logged.
         """
         self._delegations.on_background_end(callback)
+
+    def run_events(
+        self, run: str, *, session_id: str | None = None, user_id: str | None = None
+    ) -> "RunEvents | None":
+        """A background run's events, while it works and after its end (provisional).
+
+        What it reported so far and each event as it comes (``RunEvents``),
+        for a view that follows it; None for a run that is not a background
+        run of the conversation, or when no sub-agent has run here.
+        """
+        delegations = self.__dict__.get("_delegations_made")
+        if delegations is None:
+            return None
+        return delegations.run_events(self.session_ref(session_id, user_id), run)
+
+    async def interrupt_background(
+        self,
+        *,
+        session_id: str | None = None,
+        user_id: str | None = None,
+        wait: float = BACKGROUND_RELEASE_WAIT,
+    ) -> list[RunRef]:
+        """End the conversation's background runs ``interrupted`` (provisional).
+
+        What a release does for every conversation's, here for one: the CLI's
+        ``/new`` on the memory store, which keeps no conversation it leaves.
+        Their records are written before it returns. Waits up to ``wait``
+        seconds for the runs to end.
+
+        Returns:
+            The runs it interrupted, in the order they started; none when no
+            sub-agent has run here.
+        """
+        delegations = self.__dict__.get("_delegations_made")
+        if delegations is None:
+            return []
+        ref = self.session_ref(session_id, user_id)
+        interrupted = await delegations.interrupt_background(ref, wait=wait)
+        if interrupted:
+            await self._agent_records_written(ref)
+        return interrupted
 
     def _background_context(self) -> None:
         """Set in the context a background run's owner task runs in what the manager gives it.

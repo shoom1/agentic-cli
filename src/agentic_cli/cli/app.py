@@ -94,7 +94,7 @@ if TYPE_CHECKING:
     from agentic_cli.workflow.agents.policy import SubAgentPolicy
     from agentic_cli.workflow.base_manager import BaseWorkflowManager
     from agentic_cli.workflow.context import CompactResult
-    from agentic_cli.workflow.sessions import SessionInfo
+    from agentic_cli.workflow.sessions import RunRef, SessionInfo, SessionRef
     from agentic_cli.workflow.config import AgentConfig
 
 logger = Loggers.cli()
@@ -171,6 +171,17 @@ _SESSION_ID_SETTER_DEPRECATED = (
 
 #: Where ``/new``'s line says the conversation left is on the memory store.
 _NOT_KEPT_LEFT = "not kept (session_store is memory)"
+
+#: What ``/new`` on the memory store says of the background sub-agents of the
+#: conversation it left, which it stopped: the store keeps one conversation.
+STOPPED_LEFT_ONE = (
+    "Stopped 1 background sub-agent of the conversation you left: "
+    "the memory store keeps one conversation."
+)
+STOPPED_LEFT = (
+    "Stopped {count} background sub-agents of the conversation you left: "
+    "the memory store keeps one conversation."
+)
 
 
 #: Whether ``_stop_runs_on_signals`` installed its handlers in this process.
@@ -473,7 +484,7 @@ class BaseCLIApp:
         self._workflow_controller.usage_tracker = self._usage_tracker
         # Each manager the controller publishes tells the app as one of its
         # background runs ends: its notice is due.
-        self._workflow_controller.on_background_end(self._background_notices.ended)
+        self._workflow_controller.on_background_end(self._background_ended)
         # Each manager's background runs ask the user through the app once
         # it can be asked (``cli/background_input.py``); the turn lock's
         # release is one of the moments it can.
@@ -737,6 +748,14 @@ class BaseCLIApp:
         if notices is None:
             notices = self.__dict__["_background_notices_made"] = BackgroundNotices(self)
         return notices
+
+    def _background_ended(self, conversation: "SessionRef | None", ref: "RunRef") -> None:
+        """A background run ended (the one callback every manager is given):
+        a conversation this process left, held while its background runs
+        worked, is let go once the last has ended; then its notice is due."""
+        controller = self._workflow_controller
+        self._conversation.let_go_left(controller.workflow if controller.is_ready else None)
+        self._background_notices.ended(conversation, ref)
 
     @property
     def _background_input(self) -> BackgroundInput:
@@ -1286,6 +1305,14 @@ class BaseCLIApp:
         # reinitialization kept holding it still, or its lookup failed) is
         # dropped once a workflow is ready.
         leaving = not kept and not moving
+        # The memory store keeps no conversation it leaves: the background
+        # runs of the one left are stopped once the switch is made, before
+        # it is dropped. (Another backend's manager goes, and ends them.)
+        stopping = (
+            getattr(parts.workflow, "interrupt_background", None)
+            if leaving and old is not None else None
+        )
+        stopped = 0
         dropping = parts.workflow if stored and leaving else None
         later = leaving and not stored and old is not None
         place, interrupted = None, None
@@ -1318,11 +1345,17 @@ class BaseCLIApp:
             self.session.add_message("system", line)
             if moving and target == OrchestratorType.LANGGRAPH.value:
                 self.session.add_warning(_LANGGRAPH_DEPRECATION)
+            if stopped:
+                self.session.add_warning(
+                    STOPPED_LEFT_ONE if stopped == 1 else STOPPED_LEFT.format(count=stopped)
+                )
 
         try:
             switched = await self._conversation.switch(
                 new, parts, place=place, propose=not moving, generated=True
             )
+            if switched.made and stopping is not None:
+                stopped = len(await stopping(session_id=old))
             if switched.made and (dropping is not None or later):
                 # Kept until the store has it no more: a delete that raises,
                 # even after a Ctrl+C stopped the wait, leaves it to the next

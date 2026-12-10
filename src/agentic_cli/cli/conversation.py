@@ -56,6 +56,7 @@ from agentic_cli.cli.waiting_jobs import (
     waiting_here,
 )
 from agentic_cli.logging import Loggers
+from agentic_cli.workflow.agents import BACKGROUND, RUN_WORKING_STATUSES
 
 if TYPE_CHECKING:
     from agentic_cli.workflow.context import CompactResult
@@ -311,6 +312,11 @@ class ConversationCore:
         #: ``/new`` (``drop_left``). Nothing lists or opens them, and a job
         #: of one would never be told.
         self.to_drop: list[str] = []
+        #: Conversations this process left while background runs of them
+        #: worked (``/new``, ``/resume``), each at its place: held still, so no
+        #: other process opens one while its runs write to it, until the last
+        #: ends (``let_go_left``) or the app opens it again.
+        self._kept: set[tuple[str, Place]] = set()
 
     @property
     def fresh(self) -> bool:
@@ -388,9 +394,37 @@ class ConversationCore:
         return None
 
     def release(self) -> None:
-        """Let go of the conversation held (at exit)."""
+        """Let go of the conversation held, and of those left and kept (at exit)."""
         if self._lock is not None:
-            self._lock.release()
+            self._lock.close()
+        self._kept.clear()
+
+    def let_go_left(self, workflow: Any) -> list[str]:
+        """Let go of each conversation left and kept held whose background
+        runs have all ended in ``workflow`` (None: no workflow ready, so none
+        works); the ids let go."""
+        gone = []
+        for session_id, place in sorted(self._kept, key=lambda kept: kept[0]):
+            if background_working(workflow, session_id, place.user):
+                continue
+            self._kept.discard((session_id, place))
+            if self._lock is not None:
+                self._lock.let_go(place.key(session_id))
+            logger.info("conversation_let_go", session_id=session_id)
+            gone.append(session_id)
+        return gone
+
+    def _keep_left(self, workflow: Any) -> None:
+        """Keep holding the conversation being left while background runs of
+        it work in ``workflow``: they write its records and transcripts on."""
+        left, place = self.session_id, self.place
+        if left is None or place is None or not place.locked or self._lock is None:
+            return
+        if not background_working(workflow, left, place.user):
+            return
+        if self._lock.keep() is not None:
+            self._kept.add((left, place))
+            logger.info("conversation_kept_held", session_id=left)
 
     async def drop_left(self, parts: TurnParts) -> bool:
         """Drop the conversations ``/new`` left that the workflow's store may
@@ -1194,7 +1228,10 @@ class ConversationCore:
         conversation, here or ``moved`` to another place, keeps what it was;
         the same id stored in another place is another conversation."""
         same = hold.session_id == self.session_id and (moved or hold.place == self.place)
+        if not same:
+            self._keep_left(parts.workflow)
         self.commit(hold)
+        self._kept.discard((hold.session_id, hold.place))  # held as the open one now
         self.place = hold.place
         self.session_id = hold.session_id
         self.turned = False
@@ -1216,6 +1253,21 @@ class ConversationCore:
         if self._lock is None:
             self._lock = ConversationLock(place.locks)
         return self._lock
+
+
+def background_working(workflow: Any, session_id: str, user: str | None = None) -> int:
+    """How many background runs of ``session_id``'s conversation work in
+    ``workflow`` (its records in memory; 0 for no workflow)."""
+    if workflow is None:
+        return 0
+    try:
+        records = workflow.agent_runs.records(workflow.session_ref(session_id, user))
+    except (AttributeError, RuntimeError):
+        return 0
+    return sum(
+        1 for record in records
+        if record.mode == BACKGROUND and record.status in RUN_WORKING_STATUSES
+    )
 
 
 #: Set while the CLI tells finished jobs on its own (at a turn's end, or a
