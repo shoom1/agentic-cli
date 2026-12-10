@@ -466,6 +466,8 @@ class TestACancelItsTaskGoesOnFrom:
             pool.release(await new)
         finally:
             task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
         assert (served, pool.free, pool.waiting) == (["new"], 1, 0)
 
@@ -502,6 +504,8 @@ class TestACancelItsTaskGoesOnFrom:
             await until(lambda: slot.held)
         finally:
             task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
         assert (pool.free, pool.waiting) == (0, 0)
         pool.release(slot)

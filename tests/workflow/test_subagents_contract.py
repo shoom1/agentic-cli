@@ -3274,10 +3274,39 @@ class TestALimitAtAPrompt:
         assert asked == ["contract_ask"]
         assert '"B"' in crew.results_read("coordinator", 2)["c2"]
         assert [e for e in events if e.type is EventType.ERROR] == []
+        # A run its limit stops takes no slot back and never says it works again.
+        assert [e.metadata["status"] for e in runs_of(events)] == [
+            RUN_STARTED, RUN_INPUT_REQUIRED, RUN_CANCELLED
+        ]
+        assert (crew.slots().free, crew.slots().waiting) == (crew.slots().size, 0)
 
         await asyncio.wait_for(crew.turn("Ask me again."), 20)
 
         assert asked == ["contract_ask", "contract_ask"]
+
+    async def test_a_limit_at_a_question_takes_no_slot_back_either(self, make_crew):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_ask,), limits=AgentLimits(timeout=0.5))],
+            subagents=SubAgentPolicy(max_active=1),
+            coordinator=[calls(delegate("researcher", "Ask.", "c1")), says("Done.")],
+            researcher=[calls(use("contract_ask", "r1"))],
+        )
+
+        async def unanswered(request: UserInputRequest) -> str:
+            await asyncio.Event().wait()  # the user does not answer
+            return "B"  # pragma: no cover
+
+        crew.answer_with(unanswered)
+        with no_blocking_calls():
+            events = await asyncio.wait_for(crew.turn(), 20)
+
+        (record,) = crew.records()
+        assert (record.status, record.cancelled_by) == (RUN_CANCELLED, "limit")
+        assert [e.metadata["status"] for e in runs_of(events)] == [
+            RUN_STARTED, RUN_INPUT_REQUIRED, RUN_CANCELLED
+        ]
+        assert (crew.slots().free, crew.slots().waiting) == (1, 0)
 
 
 def limited(**limits: Any) -> list[AgentConfig]:

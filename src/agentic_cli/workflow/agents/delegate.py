@@ -614,6 +614,8 @@ class _Working:
 
     def _goes_on(self) -> None:
         """The run went on from a cancel that ended its wait: ``running``, unless it waits again."""
+        # ``SlotPool._settle`` calls this only for a slot no wait holds, so
+        # ``asking`` is 0 already; the check keeps it so.
         if self.asking == 0:
             self.say(RUN_RUNNING)
 

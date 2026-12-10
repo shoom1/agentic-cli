@@ -138,6 +138,9 @@ class TestCancel:
         alone."""
         made = control()
         seen: dict = {}
+        looks: list[int] = []
+        rearm = made._rearm
+        made._rearm = lambda: (looks.append(1), rearm())[1]
 
         async def run() -> None:
             try:
@@ -159,6 +162,8 @@ class TestCancel:
         with pytest.raises(asyncio.CancelledError):
             await task
         assert seen == {"own": False, "cancelling": 1, "cleaned up": True}
+        # It looks again every REARM_EVERY (50 ms), not on every loop step.
+        assert len(looks) <= 6
 
     def test_who_cancels_is_the_parent_the_user_or_a_limit(self):
         with pytest.raises(ValueError, match="parent, user or limit"):

@@ -207,7 +207,10 @@ class SlotPool:
         its ``release`` is then nothing. Which it is, is seen after the
         step in which the task took the cancel (a timeout withdraws its own
         as it exits), else as the task ends (a tool call's own task, on
-        both backends).
+        both backends). It is the asking task that is looked at: a question
+        a tool runs in a task of its own (``ensure_future``, a task group's
+        child) whose timeout cancels it is taken for a stop, and the run
+        works on without its slot until it ends or asks again.
 
         Raises:
             ValueError: ``slot`` is another pool's.
@@ -322,10 +325,7 @@ class SlotPool:
             self._free -= 1
             slot._state = _HELD
         else:
-            future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-            entry = (RETURNING, next(self._arrivals), future)
-            heapq.heappush(self._waiters, entry)
-            slot._back = entry
+            future, entry = self._enqueue(RETURNING, slot)
 
             def handed(done: asyncio.Future[bool]) -> None:
                 if slot._back is entry:
@@ -353,11 +353,7 @@ class SlotPool:
             return True
         if on_wait is not None:
             on_wait()
-        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        entry = (priority, next(self._arrivals), future)
-        heapq.heappush(self._waiters, entry)
-        if slot is not None:
-            slot._back = entry
+        future, entry = self._enqueue(priority, slot)
         try:
             return await future
         except asyncio.CancelledError:
@@ -371,6 +367,17 @@ class SlotPool:
         finally:
             if slot is not None and slot._back is entry:
                 slot._back = None
+
+    def _enqueue(
+        self, priority: int, slot: Slot | None
+    ) -> tuple[asyncio.Future[bool], _Waiter]:
+        """Put a waiter in the heap, naming it as ``slot``'s take-back when it is one."""
+        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        entry = (priority, next(self._arrivals), future)
+        heapq.heappush(self._waiters, entry)
+        if slot is not None:
+            slot._back = entry
+        return future, entry
 
     def _give(self) -> None:
         """A slot came back: hand it to the first waiter still waiting, else it is free."""

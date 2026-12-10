@@ -3699,7 +3699,9 @@ step; each entry says what to use instead.
   else ahead of the runs that have not started (the run works on
   meanwhile), and the run says `running` again; a cancel that stops the run
   takes nothing back (`SlotPool.lent(on_resume=)`, provisional, is told
-  when it goes on).
+  when it goes on). A question a tool runs in a task of its own that its
+  timeout cancels is taken for a stop: that run works on without its slot
+  until it ends or asks again.
 - **The embedding model's first download draws no progress bars over the
   prompt.** The knowledge base loads its model as it opens, and on a first
   run sentence-transformers downloads it (about 90 MB for the default
