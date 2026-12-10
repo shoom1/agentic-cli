@@ -200,6 +200,7 @@ from agentic_cli.workflow.agents.slots import NEW, Slot, SlotPool
 from agentic_cli.workflow.agents.spawn import (
     AGENT_SOURCE,
     GENERAL_PURPOSE,
+    SKILL_SOURCE,
     USER_SOURCE,
     depth_sentence_applies,
     general_purpose_config,
@@ -937,15 +938,24 @@ class Delegations:
         """Whether a run of ``agent`` may start a run that works in the background.
 
         Only the root may: with the policy's per-call choice and any type
-        its ``task`` offers, or with a type its ``task`` offers that runs in
-        the background for it.
+        its ``task`` offers, or with a type its ``task`` offers, or a skill
+        it loads may start, that runs in the background for it. What gives
+        the root ``message_agent``, ``stop_agent`` and ``check_agents``
+        without the policy's ``follow_ups``.
         """
-        if not root or agent not in self._types:
+        config = self._types.get(agent)
+        if not root or config is None:
             return False
-        types = self.offered(agent, 0)
+        types = list(self.offered(agent, 0).values())
         if types and self.policy.background_per_call:
             return True
-        return any(self.mode_for(config, root=True) == BACKGROUND for config in types.values())
+        if config.skills:
+            # A skill it loads may start a type too (``tools/skills/agents.py``).
+            types += [
+                found for name in spawnable(list(self._types.values()), self.policy, SKILL_SOURCE)
+                if (found := self.config_for(name, based_on=agent)) is not None
+            ]
+        return any(self.mode_for(one, root=True) == BACKGROUND for one in types)
 
     def task_offer(
         self, caller_agent: str, depth: int, *, warn: bool = False
@@ -1166,7 +1176,10 @@ class Delegations:
         turn's runs (``SubAgentPolicy.max_runs_per_turn``), the user's does
         not. The run has the tools and the model its instance's first run
         had; an instance whose type no longer has its model or some of its
-        tools is refused (``CHOICE_GONE_ERROR``). Everything up to the run's
+        tools is refused (``CHOICE_GONE_ERROR``). It runs in its instance's
+        first run's mode: an agent's follow-up, the root's, of a background
+        instance is a background start (the start result at once); the
+        user's is blocking, as it streams in its view. Everything up to the run's
         start event is one synchronous step, so two follow-ups of one
         instance cannot both start: the type's tool names a narrowed instance
         is checked against are awaited before it (once: ``message`` hands over
@@ -1202,20 +1215,32 @@ class Delegations:
                 else:
                     _reserved[0] = False  # the reserved run starts now
             caller = request.caller
+            # A follow-up runs as its instance's first run did: a background
+            # instance's is a background start, but the user's streams in its view.
+            first = self._runs.record(conversation, instance.runs[0]) if instance.runs else None
+            mode = BACKGROUND if (
+                request.started_by != USER and (caller is None or caller.is_root)
+                and first is not None and first.mode == BACKGROUND
+            ) else BLOCKING
             ref = self._runs.next_run(
                 conversation, request.instance,
                 parent_run=None if caller is None or caller.is_root else caller.run,
             )
-            self._emit(WorkflowEvent.agent_run(
+            started = WorkflowEvent.agent_run(
                 ref, RUN_STARTED, call_id=request.call_id, title=run_title(request.message),
-                started_by=request.started_by, mode=BLOCKING, input=request.message,
-            ))
-            return await self._run(
-                ref, config, conversation, request.call_id,
+                started_by=request.started_by, mode=mode, input=request.message,
+            )
+            self._emit(started)
+            run: dict[str, Any] = dict(
                 message=request.message, state=request.state, history=None, follow_up=True,
                 tools=frozenset(instance.tools) if instance.tools is not None else None,
                 model=instance.model, based_on=based_on,
             )
+            if mode == BACKGROUND:
+                return self._in_background(
+                    ref, config, conversation, request.call_id, started, **run
+                )
+            return await self._run(ref, config, conversation, request.call_id, **run)
 
     def close(self, conversation: SessionRef | None, instance: str, *, reason: str) -> list[str]:
         """Close the idle or stopped ``instance`` of ``conversation`` and its descendants.

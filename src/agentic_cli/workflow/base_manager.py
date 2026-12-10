@@ -2133,13 +2133,16 @@ class BaseWorkflowManager(ABC):
 
         Only a root that can continue them does (it has ``message_agent``: it
         can have sub-agents, its own or types started at run time, and the
-        policy's ``follow_ups``); without the tool it could do nothing with an
-        open instance.
+        policy's ``follow_ups`` or a run it starts may work in the background);
+        without the tool it could do nothing with an open instance.
         """
         config = next((c for c in self._agent_configs if c.name == root), None)
         return (
             config is not None
-            and self.subagent_policy.follow_ups
+            and (
+                self.subagent_policy.follow_ups
+                or self._delegations.background_possible(root)
+            )
             and can_have_children(config, self._agent_configs, self.subagent_policy, root=True)
         )
 

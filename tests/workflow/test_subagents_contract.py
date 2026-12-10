@@ -8971,3 +8971,202 @@ class TestABackgroundRunsMark:
         assert before is False
         assert texts_of(events) == ["Noted."]
         assert await crew.marked() is True
+
+
+class TestFollowingUpABackgroundRun:
+    """Spec 5.1: the root that can have background children gets the parent's
+    tools without ``follow_ups``; a follow-up of a background instance runs
+    in the background, as its first run did (a start result); a working one
+    is steered, interrupted and stopped as a blocking one is."""
+
+    @pytest.mark.parametrize("policy, researcher", [
+        (None, {"background": True}),
+        (SubAgentPolicy(background_by_default=True), {}),
+        (PER_CALL, {}),
+    ])
+    async def test_the_root_gets_the_parents_tools_and_its_roster(
+        self, make_crew, policy, researcher
+    ):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher", "writer")),
+             agent("researcher", **researcher),
+             agent("writer", sub_agents=("checker",), background=False),
+             agent("checker")],
+            subagents=policy,
+            coordinator=[calls(delegate("writer", "Write X.", "c1")), says("Done."),
+                         says("Hello again.")],
+            writer=[calls(delegate("checker", "Check X.", "w1")), says("Wrote X.")],
+            checker=[says("Checked.")],
+        )
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await crew.manager.load_session(SESSION, user_id=USER)
+        await asyncio.wait_for(crew.turn("And now?"), 10)
+
+        assert crew.tool_names("coordinator") == [
+            "task", "message_agent", "stop_agent", "check_agents",
+        ]
+        assert crew.tool_names("writer") == ["task"]  # a sub-agent's are blocking: no more
+        assert crew.opening("coordinator", -1) == [
+            roster("- writer-1 (writer, idle): Write X. — Wrote X."), "Go.",
+        ]
+
+    async def test_message_agent_to_an_idle_one_starts_it_in_the_background(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         calls(message("researcher-1", "Now find Y.", "c2")), says("Asked it.")],
+            researcher=[says("X is 42."), calls(use("contract_hold", "r1")), says("Y is 7.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        await asyncio.wait_for(crew.turn("And Y?"), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        assert json.loads(crew.results_read("coordinator")["c2"]) == {
+            "success": True, "agent": "researcher-1", "run": "researcher-1#2", "status": RUN_RUNNING,
+        }
+        assert [(r.ref.run, r.mode, r.status) for r in crew.records()] == [
+            ("researcher-1#1", "background", RUN_COMPLETED),
+            ("researcher-1#2", "background", RUN_RUNNING),
+        ]
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+        assert (crew.records()[-1].status, crew.records()[-1].result) == (RUN_COMPLETED, "Y is 7.")
+        assert "X is 42." in crew.bodies("researcher")[-1]  # its history kept
+
+    async def test_a_working_one_is_steered(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         calls(message("researcher-1", "Also find Z.", "c2")), says("Told it.")],
+            researcher=[calls(use("contract_hold", "r1")), says("X is 42; Z is 42.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+
+        await asyncio.wait_for(crew.turn("Z too?"), 10)
+        HELD["go"].set()
+        await until(lambda: not crew.background())
+
+        assert json.loads(crew.results_read("coordinator")["c2"]) == {
+            "success": True, "agent": "researcher-1", "run": "researcher-1#1",
+            "status": "running", "note": STEERED,
+        }
+        assert crew.last_message("researcher", 1) == "Also find Z."
+        assert crew.records()[0].result == "X is 42; Z is 42."
+
+    async def test_interrupt_true_stops_it_and_starts_the_message_in_the_background(
+        self, make_crew
+    ):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         calls(message("researcher-1", "Find Y instead.", "c2", interrupt=True)),
+                         says("Switched.")],
+            researcher=[calls(use("contract_block", "r1")), says("Y is 7.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+
+        await asyncio.wait_for(crew.turn("Y instead."), 10)
+        await until(lambda: not crew.background())
+
+        assert json.loads(crew.results_read("coordinator")["c2"]) == {
+            "success": True, "agent": "researcher-1", "run": "researcher-1#2", "status": RUN_RUNNING,
+        }
+        assert [(r.ref.run, r.mode, r.status, r.cancelled_by) for r in crew.records()] == [
+            ("researcher-1#1", "background", RUN_CANCELLED, "parent"),
+            ("researcher-1#2", "background", RUN_COMPLETED, None),
+        ]
+        assert crew.records()[-1].result == "Y is 7."
+
+    async def test_stop_agent_ends_a_working_one_cancelled_by_its_parent(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         calls(stop("researcher-1", "c2")), says("Stopped it.")],
+            researcher=[calls(use("contract_block", "r1"))],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+
+        await asyncio.wait_for(crew.turn("Stop it."), 10)
+        await until(lambda: not crew.background())
+
+        assert json.loads(crew.results_read("coordinator")["c2"]) == {
+            "success": True, "agent": "researcher-1", "status": INSTANCE_IDLE,
+            "stopped": "researcher-1#1", "closed": [],
+        }
+        (record,) = crew.records()
+        assert (record.status, record.cancelled_by, record.error) == (
+            RUN_CANCELLED, "parent", "stopped by its parent",
+        )
+        assert crew.instances() == [("researcher-1", INSTANCE_IDLE)]
+
+    async def test_the_users_stop_ends_a_working_one(self, make_crew):
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it.")],
+            researcher=[calls(use("contract_block", "r1"))],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(BLOCKING["started"].wait(), 10)
+
+        with no_blocking_calls():
+            stopped = await asyncio.wait_for(crew.manager.stop_instance("researcher-1"), 10)
+
+        assert stopped is True
+        (record,) = crew.records()
+        assert (record.status, record.cancelled_by) == (RUN_CANCELLED, "user")
+        assert crew.instances() == [("researcher-1", INSTANCE_STOPPED)]
+        assert not crew.background()
+
+    async def test_one_a_release_interrupted_is_continued(self, make_crew):
+        crew = make_crew(
+            background_team(), store="sqlite",
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         calls(message("researcher-1", "Go on.", "c2")), says("Asked it again.")],
+            researcher=[calls(use("contract_hold", "r1")), says("Went on.")],
+        )
+        await asyncio.wait_for(crew.turn(), 10)
+        await asyncio.wait_for(HELD["started"].wait(), 10)
+        await asyncio.wait_for(crew.manager.cleanup(), 10)
+
+        await asyncio.wait_for(crew.turn("Go on."), 10)
+        await until(lambda: not crew.background())
+
+        assert json.loads(crew.results_read("coordinator")["c2"]) == {
+            "success": True, "agent": "researcher-1", "run": "researcher-1#2", "status": RUN_RUNNING,
+        }
+        assert [(r.ref.run, r.status) for r in crew.records()] == [
+            ("researcher-1#1", RUN_INTERRUPTED), ("researcher-1#2", RUN_COMPLETED),
+        ]
+        assert crew.records()[-1].result == "Went on."
+
+
+class TestASkillsBackgroundRun:
+    """Spec 4.4: a skill whose type runs in the background for the root starts
+    it there: ``load_skill`` returns the start result, with the skill's name."""
+
+    async def test_load_skill_returns_the_start_result(self, make_crew, project):
+        crew = make_crew(
+            skill_team(make_skill(project.parent / "skills"), background=True), subagents=SKILLS,
+            coordinator=[calls(load("research", "c1")), says("Started it.")],
+            helper=[says("Found it.")],
+        )
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+
+        assert json.loads(crew.results_read("coordinator")["c1"]) == {
+            **started_result("helper-1"), "skill": "research",
+        }
+        (record,) = crew.records()
+        assert (record.mode, record.status, record.started_by, record.result) == (
+            "background", RUN_COMPLETED, "skill:research", "Found it.",
+        )
+        assert crew.tool_names("coordinator")[-3:] == [
+            "message_agent", "stop_agent", "check_agents",
+        ]

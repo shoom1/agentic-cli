@@ -622,8 +622,10 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         which declares for each request what the run that asks may start, and
         whose calls run each sub-agent on that type's own runner
         (``_run_agent``); with
-        ``SubAgentPolicy.follow_ups`` it also gets ``message_agent``,
-        ``stop_agent`` and ``check_agents`` (``FollowUpTool``). Only the root's
+        ``SubAgentPolicy.follow_ups``, or, for the root, when a run it starts
+        may work in the background (``Delegations.background_possible``), it
+        also gets ``message_agent``, ``stop_agent`` and ``check_agents``
+        (``FollowUpTool``). Only the root's
         long-running tools are wrapped: a pending one would pause a
         sub-agent's run for good.
 
@@ -651,7 +653,9 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
             tools = [*tools, TaskTool(
                 config.name, lambda: self._delegations, root=root, warn=model is None,
             )]
-            if self.subagent_policy.follow_ups:
+            if self.subagent_policy.follow_ups or self._delegations.background_possible(
+                config.name, root=root
+            ):
                 clash = next((name for name in FOLLOW_UP_TOOLS if name in names), None)
                 if clash is not None:
                     raise AgentGraphError(

@@ -4257,6 +4257,77 @@ class TestTheEndOfABackgroundRun:
         ]
 
 
+class TestABackgroundTypeASkillStarts:
+    def test_makes_a_background_run_possible_for_the_root(self):
+        types = {
+            "lead": AgentConfig(name="lead", prompt="p", sub_agents=["writer"],
+                                skills=["research"]),
+            "writer": AgentConfig(name="writer", prompt="p"),
+            "helper": AgentConfig(name="helper", prompt="p", background=True,
+                                  spawnable_by=frozenset({"skill"})),
+        }
+        skills = SubAgentPolicy(spawn_sources={"skill"})
+        assert delegations(answering()[0], types=types, policy=skills).background_possible("lead")
+        assert not delegations(answering()[0], types=types).background_possible("lead")
+
+
+class TestABackgroundFollowUp:
+    """A follow-up runs in its instance's first run's mode: the root's
+    follow-up of a background instance is a background start; the user's
+    streams (blocking), as ``/agent new``'s first run does."""
+
+    async def test_the_roots_follow_up_of_a_background_instance(self):
+        runs = AgentRuns()
+        made = delegations(answering()[0], runs=runs, types=IN_BACKGROUND)
+        first = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(first.task, 5)
+        await until(lambda: not made.background_tree(CONVERSATION))
+
+        again = Turn(lambda: made.follow_up(FollowUpRequest(
+            instance="researcher-1", message="Now Y.", started_by="agent:root", call_id="c2",
+        )))
+        await asyncio.wait_for(again.task, 5)
+        await until(lambda: not made.background_tree(CONVERSATION))
+
+        assert again.result.result == {
+            "success": True, "agent": "researcher-1", "run": "researcher-1#2",
+            "status": RUN_RUNNING,
+        }
+        assert [(r.ref.run, r.mode, r.status) for r in runs.records(CONVERSATION)] == [
+            ("researcher-1#1", BACKGROUND, RUN_COMPLETED),
+            ("researcher-1#2", BACKGROUND, RUN_COMPLETED),
+        ]
+
+    async def test_the_users_follow_up_of_one_is_blocking(self):
+        runs = AgentRuns()
+        made = delegations(answering()[0], runs=runs, types=IN_BACKGROUND)
+        first = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(first.task, 5)
+        await until(lambda: not made.background_tree(CONVERSATION))
+
+        again = Turn(lambda: made.follow_up(FollowUpRequest(
+            instance="researcher-1", message="Now Y.", started_by="user",
+        )))
+        await asyncio.wait_for(again.task, 5)
+
+        assert again.result.result["status"] == RUN_COMPLETED
+        assert [r.mode for r in runs.records(CONVERSATION)] == [BACKGROUND, BLOCKING]
+
+    async def test_a_blocking_instances_follow_up_is_blocking(self):
+        runs = AgentRuns()
+        made = delegations(answering()[0], runs=runs)
+        first = Turn(lambda: made.delegate(request()))
+        await asyncio.wait_for(first.task, 5)
+
+        again = Turn(lambda: made.follow_up(FollowUpRequest(
+            instance="researcher-1", message="Now Y.", started_by="agent:root", call_id="c2",
+        )))
+        await asyncio.wait_for(again.task, 5)
+
+        assert again.result.result["status"] == RUN_COMPLETED
+        assert [r.mode for r in runs.records(CONVERSATION)] == [BLOCKING, BLOCKING]
+
+
 class TestTheOffersWarning:
     """``task_offer`` warns of a type without a description only when asked
     (a build asks, a per-request offer does not)."""
