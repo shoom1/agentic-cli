@@ -9893,11 +9893,10 @@ class TestTheBackgroundNoticeAcrossARestart:
         await second.manager.initialize_services()
         await second.manager._save_agent_records(second.conversation, data)
 
-        with capture_logs() as logs:
-            await second.manager.load_session(SESSION, user_id=USER)
+        await second.manager.load_session(SESSION, user_id=USER)
 
-        assert [log["event"] for log in logs if log["event"] == "subagent_records_ignored"] == [
-            "subagent_records_ignored"
-        ]
+        # Ignored as records that do not read (kept, never written over).
+        assert second.conversation in second.manager._agents_unwritten
+        assert second.records() == []
         assert second.manager.untold_background() == []
         assert await told(second) == []
