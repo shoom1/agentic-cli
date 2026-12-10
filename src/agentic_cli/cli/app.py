@@ -32,6 +32,12 @@ from prompt_toolkit.history import InMemoryHistory
 from thinking_prompt import AppInfo, ThinkingPromptSession, ThinkingPromptStyles
 
 from agentic_cli.cli.agent_view import AgentView, bind_ctrl_c, leave_view, open_view, start_view
+from agentic_cli.cli.background_notices import (
+    ENDED_UNTOLD,
+    ENDED_UNTOLD_ONE,
+    BackgroundNotices,
+    untold,
+)
 from agentic_cli.cli.commands import Command, CommandRegistry
 from agentic_cli.cli.dialogs import serialize_dialogs
 from agentic_cli.cli.message_processor import MessageProcessor, _says_so_when_stopped
@@ -464,6 +470,9 @@ class BaseCLIApp:
             subagents=policy,
         )
         self._workflow_controller.usage_tracker = self._usage_tracker
+        # Each manager the controller publishes tells the app as one of its
+        # background runs ends: its notice is due.
+        self._workflow_controller.on_background_end(self._background_notices.ended)
         self._message_processor = MessageProcessor()
         self.should_exit = False
 
@@ -709,6 +718,16 @@ class BaseCLIApp:
         except KeyError:
             core = self.__dict__["_conversation_core"] = ConversationCore()
             return core
+
+    @property
+    def _background_notices(self) -> BackgroundNotices:
+        """When the main agent is told its background sub-agents ended
+        (``cli/background_notices.py``); made on first use (an app built with
+        ``__new__`` too)."""
+        notices = self.__dict__.get("_background_notices_made")
+        if notices is None:
+            notices = self.__dict__["_background_notices_made"] = BackgroundNotices(self)
+        return notices
 
     @property
     def _turn_lock(self) -> asyncio.Lock:
@@ -1045,7 +1064,9 @@ class BaseCLIApp:
         """Run the user's ``message`` as a turn of the conversation
         (``ConversationCore.run_turn``: one at a time, under the turn lock),
         then, at the turn boundary, tell the finished jobs that wait for it
-        (``job_auto_resume``) through the app's ``resume_finished_jobs``.
+        (``job_auto_resume``) through the app's ``resume_finished_jobs``, and
+        the background sub-agents that ended untold, whatever that setting
+        (``BackgroundNotices.tell``).
 
         Args:
             message: User message to process
@@ -1056,6 +1077,7 @@ class BaseCLIApp:
         # opted in (gated by the job_auto_resume setting).
         if getattr(self._settings, "job_auto_resume", False):
             await self._resume_on_its_own()
+        await self._background_notices.tell()
 
     def _turn_parts(self) -> TurnParts:
         """What a write to the conversation runs on besides it, as the app has it now."""
@@ -1370,7 +1392,9 @@ class BaseCLIApp:
 
         Its finished jobs are named, not run: this runs outside the input
         handler, where Ctrl+C cannot stop a turn. They are told at the first
-        turn boundary (``job_auto_resume``) or by ``/jobs resume``.
+        turn boundary (``job_auto_resume``) or by ``/jobs resume``. Its
+        background sub-agents that ended untold are named too, and told once
+        the app is idle (``_open_on_startup``).
         """
         hold, self._pending_hold = self._pending_hold, None
         if hold is not None and hold.session_id != session_id:
@@ -1386,6 +1410,8 @@ class BaseCLIApp:
 
         Counted as the status bar's ``↻N`` and ``/jobs resume`` count them
         (``cli/waiting_jobs.py``, through ``ConversationCore.waiting_jobs``).
+        Then how many of its background sub-agents ended untold
+        (``ENDED_UNTOLD``): they are told once the app is idle.
         """
         waiting = await self._conversation.waiting_jobs(self._turn_parts())
         if len(waiting) == 1:
@@ -1398,6 +1424,11 @@ class BaseCLIApp:
                 f"{len(waiting)} finished jobs wait for this conversation: "
                 "/jobs resume tells them now.",
             )
+        ended = untold(self)
+        if len(ended) == 1:
+            self.session.add_message("system", ENDED_UNTOLD_ONE)
+        elif ended:
+            self.session.add_message("system", ENDED_UNTOLD.format(count=len(ended)))
 
     async def _leave_view_first(self) -> None:
         """Leave the open sub-agent's view, if one is: ``/new`` and ``/resume``
@@ -1406,12 +1437,15 @@ class BaseCLIApp:
             await self.leave_agent_view()
 
     async def _tell_its_finished_jobs(self) -> None:
-        """Once a conversation is open, its finished jobs resume (``job_auto_resume``).
+        """Once a conversation is open, its finished jobs resume (``job_auto_resume``),
+        and the main agent is told its background sub-agents that ended
+        untold, whatever that setting (``BackgroundNotices.tell``).
 
         After the switch, outside the turn lock: each resume is a turn of its own.
         """
         if getattr(self._settings, "job_auto_resume", False):
             await self._resume_on_its_own()
+        await self._background_notices.tell()
 
     async def _open_conversation(self, session_id: str, backend: str | None = None) -> bool:
         """The switch to a stored conversation, under the turn lock (``resume_session``)."""
@@ -2167,19 +2201,21 @@ class BaseCLIApp:
             while not self.session.app.is_running:
                 await asyncio.sleep(0.02)
             await self._name_waiting_proposals()
-            if target is None:
-                return
-            try:
-                await self._resume(target)  # one not opened stays in the run's own
-            except Exception as error:  # noqa: BLE001 - the new conversation goes on
-                logger.debug("startup_open_failed", session_id=target, exc_info=True)
-                reason = str(error) or type(error).__name__
-                if self._session_id == target:  # opened: the next turn goes there
-                    self.session.add_error(
-                        f"Opened '{target}', but could not show where it left off: {reason}"
-                    )
-                else:
-                    self.session.add_error(f"Could not open '{target}': {reason}")
+            if target is not None:
+                try:
+                    await self._resume(target)  # one not opened stays in the run's own
+                except Exception as error:  # noqa: BLE001 - the new conversation goes on
+                    logger.debug("startup_open_failed", session_id=target, exc_info=True)
+                    reason = str(error) or type(error).__name__
+                    if self._session_id == target:  # opened: the next turn goes there
+                        self.session.add_error(
+                            f"Opened '{target}', but could not show where it left off: {reason}"
+                        )
+                    else:
+                        self.session.add_error(f"Could not open '{target}': {reason}")
+        # The turn lock is let go: its background sub-agents that ended untold
+        # are told now, while the app waits at the prompt.
+        self._background_notices.due()
 
     def _place(self) -> Place:
         """Where the conversation is kept: its backend and store, as the
@@ -2312,6 +2348,7 @@ class BaseCLIApp:
             self.session, self._workflow_controller, settings=self._settings,
             conversation=lambda: (self._settings.default_user, self._session_id),
             kept_elsewhere=self._kept_elsewhere,
+            tell_background=self._background_notices.due,
         )
 
     async def run(self) -> None:
@@ -2365,10 +2402,14 @@ class BaseCLIApp:
             # and the run goes on, until /exit interrupts it or it ends.
             if not bind_ctrl_c(self.session, lambda: self._agent_view):
                 logger.info("agent_view_ctrl_c_not_bound")
+            # Ctrl+C stops a background sub-agents' notice told while the app
+            # waits at the prompt, which runs outside the input handler too.
+            if not self._background_notices.bind_ctrl_c(self.session):
+                logger.info("background_notice_ctrl_c_not_bound")
 
             # Keep long-running jobs visible in the status bar while the
             # session runs, independent of the agent loop.
-            async with job_monitor.running():
+            async with job_monitor.running(), self._background_notices.running():
                 # What --continue / --resume open, once the prompt is up.
                 opening = asyncio.create_task(self._open_on_startup())
                 try:

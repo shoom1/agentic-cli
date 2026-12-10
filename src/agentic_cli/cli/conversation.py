@@ -19,10 +19,11 @@ whichever way it changed and wherever a Ctrl+C lands.
 
 What writes to the conversation runs here too, under the core's turn lock,
 which every switch takes as well: a turn (``run_turn``), ``/compact``
-(``compact``), and a finished job's notice (``run_job_resume``), for each
+(``compact``), a finished job's notice (``run_job_resume``), for each
 job that waits for the conversation (``deliver_finished_jobs``, by
-``cli/waiting_jobs.py``'s rule, which ``waiting_jobs`` names them by), each
-held to write first (an id this run made is held from its first write).
+``cli/waiting_jobs.py``'s rule, which ``waiting_jobs`` names them by), and
+the notice of its background sub-agents that ended (``deliver_background``),
+each held to write first (an id this run made is held from its first write).
 ``BaseCLIApp`` forwards to them, on its parts as they are (``TurnParts``).
 Each drops first the conversations ``/new`` left on the memory store that
 the workflow's store may still hold, the workflow being down then or their
@@ -39,6 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from agentic_cli.cli.background_notices import untold_of
 from agentic_cli.cli.conversation_lock import ConversationLock, Taken
 from agentic_cli.cli.message_processor import (
     CANCELLED_LINE,
@@ -268,6 +270,11 @@ class ConversationCore:
         #: said: the deliveries the CLI makes on its own say it once per
         #: conversation.
         self._said_not_told: set[tuple[str, str | None]] = set()
+        #: The conversation and the background runs a notice could not start
+        #: a turn for (``deliver_background``): not tried again for them until
+        #: a turn the user types has run, a run ends or the conversation is
+        #: opened anew.
+        self._background_stuck: tuple[str | None, frozenset[str]] | None = None
         #: Conversations ``/new`` left on the memory store that the
         #: workflow's store may still hold (the workflow was down then, or
         #: their lookup or delete raised): dropped once a workflow is ready,
@@ -590,7 +597,7 @@ class ConversationCore:
             asyncio.CancelledError: Ctrl+C stopped it, as the processor
                 says, or while it waited for the turn lock.
         """
-        return await self._write(
+        ran = await self._write(
             parts,
             lambda: parts.processor.process(
                 message=message,
@@ -603,6 +610,11 @@ class ConversationCore:
             turns=True,
             echo=message,
         )
+        if ran:
+            # A turn the user typed has run: a notice that could not start is
+            # tried again after it.
+            self._background_stuck = None
+        return ran
 
     async def run_instance(self, instance: str, message: str, parts: TurnParts) -> bool:
         """Run the user's ``message`` as the next run of a sub-agent, in its view.
@@ -728,6 +740,82 @@ class ConversationCore:
             ),
             turns=True,
         )
+
+    async def deliver_background(self, parts: TurnParts) -> bool:
+        """Tell the main agent, in one notice turn, the background runs of this
+        conversation that ended untold.
+
+        The workflow's ``tell_background``, drawn by the processor's
+        ``process_background``: under the turn lock as ``tell_root``, held to
+        write, ``turned`` (the main agent answered) and ``written``, counted
+        as ``_write`` counts it (a turn that raised or was cancelled on a
+        ready workflow counts). It keeps a frame of its own, mirroring
+        ``_write``'s, since it reads the untold runs again inside the lock
+        and remembers the set that could not start; the
+        conversations ``/new`` left dropped around it (``drop_left``). Only
+        on a ready workflow (it starts none). The runs are looked at again
+        under the lock: a notice that ran meanwhile told them. A notice whose
+        turn could not start (the conversation open in another process, or
+        the turn refused or failed before it ran: its runs still untold) is
+        said once: it is not tried again for the same runs here until a turn
+        the user types has run (``run_turn`` forgets it), a run ends since, or
+        the conversation is opened anew.
+
+        Args:
+            parts: The app's parts it runs on.
+
+        Returns:
+            Whether a notice turn ran and told them: False when none waits,
+            the workflow is not ready, or its turn could not start.
+
+        Raises:
+            asyncio.CancelledError: Ctrl+C stopped it, as the processor
+                says, or while it waited for the turn lock.
+        """
+        controller = parts.controller
+        if not controller.is_ready or not self._untold(parts):
+            return False
+        async with self.turn_lock:
+            untold = self._untold(parts)
+            if not untold or self.background_stuck(untold):
+                return False
+            if not self._held_to_write(parts.ui):
+                self._background_stuck = (self.session_id, untold)
+                return False
+            async with self._dropping_left(parts):
+                self.turned = True
+                wrote = False
+                try:
+                    result = await parts.processor.process_background(
+                        workflow_controller=controller,
+                        ui=parts.ui,
+                        settings=parts.settings,
+                        usage_tracker=parts.tracker,
+                        session_id=self.session_id,
+                    )
+                    wrote = getattr(result, "status", None) is not TurnStatus.UNAVAILABLE
+                except BaseException:
+                    wrote = controller.is_ready  # it may have begun
+                    raise
+                finally:
+                    if wrote:
+                        self.written = True
+            if untold <= self._untold(parts):
+                self._background_stuck = (self.session_id, untold)
+                return False
+            return True
+
+    def _untold(self, parts: TurnParts) -> frozenset[str]:
+        """The background runs of this conversation that ended untold, by run
+        id: none when the workflow is not ready, or keeps none."""
+        user = getattr(parts.settings, "default_user", None)
+        records = untold_of(parts.controller, self.session_id, user)
+        return frozenset(record.ref.run or "" for record in records)
+
+    def background_stuck(self, runs: frozenset[str]) -> bool:
+        """Whether a notice for exactly ``runs`` could not start here and is not
+        tried again until a turn the user types, a run that ends or a switch."""
+        return self._background_stuck == (self.session_id, runs)
 
     async def _write(
         self,
@@ -1084,6 +1172,7 @@ class ConversationCore:
         if not same:
             self.opened_empty, self.written = opened_empty, False
             self.deferred = deferred
+        self._background_stuck = None  # opened anew: its notice is tried again
         _start_over(parts, moved=moved)
 
     def _at(self, place: Place | None) -> Place:

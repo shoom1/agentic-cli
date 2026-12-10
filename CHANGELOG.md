@@ -575,6 +575,62 @@ the start of the entry's title.
 
 ### Added
 
+- **The main agent is told its background sub-agents ended, in one notice
+  for every run that ended since the last, on both backends.** A background
+  run's end waits untold (`RunRecord.told`: None for a blocking run, False
+  once a background run ended, True once told; kept with the records, read
+  as None from records written before it), and the CLI tells the main agent
+  as soon as the conversation is open and idle (no turn running, no
+  sub-agent's view open, the input line empty), also while the app waits at
+  the prompt, else when the running turn ends, when a conversation is opened
+  and on `/back`, whatever `job_auto_resume` says. One notice turn names
+  every run that ended untold: "[Automatic sub-agent notification — not
+  written by the user]", then "A sub-agent you started in the background has
+  finished. Tell the user what it means." (several: "Sub-agents you started
+  in the background have finished. Tell the user what their results mean."),
+  then each run's result envelope as JSON, a line each, in the order they
+  ended, through the tool result cap; a run that ends while it runs is the
+  next notice, told right after it. Its runs are marked told as the turn
+  starts, so none is told twice, across a restart too. After a restart a
+  background run the app closed under (a release interrupted it at exit, or
+  the process was gone while it worked) is named instead: "These sub-agents
+  were interrupted when the app closed: researcher-1 (Find X.). Continue one
+  with message_agent, or ask the user."; one that ended untold before it is
+  told with its record's envelope (the first 200 characters of its result).
+  The notice is a turn of the main agent as `tell_root`'s: left out of
+  `recent_messages` and the conversation's row, the outside-content mark the
+  runs brought written with it. A line says what it tells ("↻ Background
+  sub-agent ended: researcher-1 (completed) — telling the main agent."), the
+  status bar's `↻N` counts the runs waiting with the finished jobs (in a
+  view they wait for `/back`), a startup that opens the conversation names
+  them ("A background sub-agent ended since the main agent was last told: it
+  is told once the app is idle."), and Ctrl+C stops a notice turn told while
+  the app waits (a key binding of its own, active only then). A notice whose
+  turn could not start (the conversation open in another process, the turn
+  refused or failed before it ran) is said once and not tried again for the
+  same runs until a turn you type has run (it is tried after that turn), a
+  run ends or the conversation is opened anew; the 2-second tick never
+  retries it. `/agent <id>` waits for a notice turn told while the app waits
+  before it opens the view. New (provisional): the manager's `untold_background()`,
+  `tell_background()` and `on_background_end(callback)`,
+  `AgentRuns.mark_told`, `agentic_cli.workflow.agents.envelope`'s
+  `background_notice`, `record_envelope`, `BACKGROUND_NOTICE_HEADER`,
+  `BACKGROUND_NOTICE_ASK`, `BACKGROUND_NOTICE_ASK_SEVERAL` and
+  `INTERRUPTED_AT_CLOSE`, `ConversationCore.deliver_background`,
+  `MessageProcessor.process_background`, `BACKGROUND_TELLING` and
+  `BACKGROUND_TELLING_ONE` (in `agentic_cli.cli.message_processor`),
+  `WorkflowController.on_background_end`, `JobMonitor`'s `tell_background=`
+  keyword and `show_agents()`, and `agentic_cli.cli.background_notices`.
+- **The status bar's agents segment.** While runs of the open
+  conversation's background trees (each background run and every run under
+  it) work, the status bar says so after the jobs segment, in the main
+  conversation and in a sub-agent's view: `agents: 2 working · 1 queued`,
+  and `agents: 1 needs you` while one waits on the user; none when none
+  works. It is drawn again at once when a background run ends, and at the
+  job monitor's tick, every 2 seconds, for a run's working status
+  (`agentic_cli.cli.agents_segment.agents_segment`,
+  `WorkflowController.agents_status_segment`). With the default policy it
+  never shows.
 - **Background sub-agent runs: `AgentConfig.background` and
   `SubAgentPolicy.background_by_default`, `background_per_call` and
   `max_background`, on both backends.** The main agent's delegation to a
@@ -628,7 +684,9 @@ the start of the entry's title.
   by agent and model, in no turn (`turn` None; the status bar's token count
   is the main agent's), and an outside-content mark it brought is held by
   the manager and written by a notice to the main agent (`tell_root`). Its
-  result is read with `check_agents` or `/agents`.
+  result reaches the main agent in a notice (**The main agent is told its
+  background sub-agents ended…**), and is read with `check_agents` or
+  `/agents`.
 - **A release ends the background runs `interrupted`.** `cleanup()`,
   `reinitialize()` (a model switch), `give_services` (a backend switch hands
   the services to the new manager before releasing the old one) and that
@@ -936,9 +994,9 @@ the start of the entry's title.
   continue it). `/back` waits for a run still working,
   prints `── back to main ──`, and, when a run you started there ended, the
   main agent gets one notice turn with its latest envelope (`tell_root`),
-  drawn as a job's notice is; the main agent's notices (finished jobs) wait
-  while a view is open, counted in `↻N`, and are told after it
-  (`job_auto_resume`). In a view `/status` shows the sub-agent's context,
+  drawn as a job's notice is; the main agent's notices (finished jobs,
+  background sub-agents' ends) wait while a view is open, counted in `↻N`,
+  and are told after it (the jobs as `job_auto_resume` says). In a view `/status` shows the sub-agent's context,
   `/compact` is refused, `/new` and `/resume` leave it first; a closed
   sub-agent's view is read-only (no prompt). The app's `agent_view`,
   `open_agent_view(id)` and `leave_agent_view()` (provisional) are what the

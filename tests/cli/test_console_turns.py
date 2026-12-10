@@ -1,8 +1,9 @@
 """Turns on a real console, over a pty: Ctrl+C, a question, typing ahead,
-``/new``, ``/resume``, ``/compact``, the status bar's ``ctx`` and a
+``/new``, ``/resume``, ``/compact``, the status bar's ``ctx``, a
 sub-agent's view (``/agent <id>``: a follow-up, a line that steers the run
 that works, Ctrl+C on it, ``/back``; ``/agent new``: a new
-sub-agent's first run in its view).
+sub-agent's first run in its view) and a background sub-agent's notice,
+told while the app waits at the prompt.
 
 thinking-prompt 0.4's Ctrl+C cancels the turn's task, its dialogs are
 ``Dialog`` objects, drawn in a box or inline, and it refuses Enter while a
@@ -632,3 +633,35 @@ def test_a_conversation_whose_only_work_is_agent_new_is_named_at_exit(console):
     console.exit()
 
     assert "Resume this conversation" in console.transcript
+
+
+def test_a_background_runs_notice_is_drawn_above_the_prompt_while_the_app_waits(tmp_path):
+    """A background run that ends while the app waits at the prompt is told
+    to the main agent at once, in a notice turn drawn through the UI above
+    the prompt (nothing written straight to the terminal: stderr is a second
+    terminal here), and the prompt takes the next line."""
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    console = Console(cwd, home, stderr="terminal")
+    try:
+        console.type_line("background")
+        console.expect("Started it in the background.")
+        console.expect(">>>")
+
+        (cwd / "bg-release").touch()
+        console.expect(
+            "↻ Background sub-agent ended: researcher-1 (completed) — telling the main agent."
+        )
+        console.expect("Told: researcher-1")
+        console.type_line("hello")
+        console.expect("Echo: hello")
+        console.exit()
+    finally:
+        stderr = console.stderr_text()  # read before the terminal is closed
+        console.close()
+
+    transcript = console.transcript
+    assert transcript.count("Told: researcher-1") == 1
+    assert "Told:" not in stderr and "Traceback" not in stderr
+    assert "Busy" not in transcript

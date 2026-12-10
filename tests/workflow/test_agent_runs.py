@@ -21,6 +21,7 @@ from typing import Any, Callable
 import pytest
 
 from agentic_cli.workflow.agents import (
+    BACKGROUND,
     INSTANCE_CLOSED,
     INSTANCE_IDLE,
     INSTANCE_RUNNING,
@@ -845,7 +846,7 @@ class TestExportAndRestore:
                 "ended": record.ended.isoformat(), "result": "ok", "error": None,
                 "partial": False, "usage": {"m": {"input": 120, "output": 30}}, "brief": {},
                 "started_by": None, "mode": "blocking", "cancelled_by": None, "plan": "",
-                "tasks": [], "input": "", "end": 1,
+                "tasks": [], "input": "", "told": None, "end": 1,
             }],
         }
         assert datetime.fromisoformat(data["saved"]) >= record.ended
@@ -1147,3 +1148,160 @@ class TestEachChangeIsTold:
         AgentRuns(on_change=told.append).restore(ONE, source.export(ONE))
 
         assert told == []
+
+
+def background(runs: AgentRuns, conversation: SessionRef, call_id: str, agent: str) -> RunRef:
+    """A background run of ``agent``, started by ``call_id``."""
+    ref = runs.run_for(conversation, None, call_id, agent)
+    in_turn(conversation, lambda: runs.observe(WorkflowEvent.agent_run(
+        ref, RUN_STARTED, title=f"{agent} work", call_id=call_id, mode=BACKGROUND,
+    )))
+    return ref
+
+
+class TestToldOrNot:
+    """``RunRecord.told``: None for a blocking run; a background run's end
+    records it untold (False), and its notice marks it told (True,
+    ``mark_told``). Kept with the records: a restart tells no run twice, and
+    a background run found working there is interrupted and untold."""
+
+    def test_a_blocking_run_is_never_told(self):
+        runs = AgentRuns()
+        ref = started(runs, ONE, "c1", "researcher")
+        assert runs.records(ONE)[0].told is None
+
+        ended(runs, ONE, ref)
+
+        assert runs.records(ONE)[0].told is None
+
+    def test_a_background_runs_end_is_untold(self):
+        runs = AgentRuns()
+        ref = background(runs, ONE, "c1", "researcher")
+        assert runs.records(ONE)[0].told is None  # working
+
+        ended(runs, ONE, ref)
+
+        assert runs.records(ONE)[0].told is False
+
+    def test_an_end_recorded_again_never_untells_a_told_run(self):
+        runs = AgentRuns()
+        ref = background(runs, ONE, "c1", "researcher")
+        ended(runs, ONE, ref)
+        runs.mark_told(ONE, [ref.run])
+
+        ended(runs, ONE, ref)
+
+        assert runs.records(ONE)[0].told is True
+
+    def test_interrupt_open_leaves_an_ended_background_run_untold(self):
+        runs = AgentRuns()
+        working = background(runs, ONE, "c1", "researcher")
+        blocking = started(runs, ONE, "c2", "writer")
+
+        assert runs.interrupt_open(ONE) == [working, blocking]
+
+        assert [r.told for r in runs.records(ONE)] == [False, None]
+
+    def test_mark_told_marks_the_runs_named_and_tells_one_change(self):
+        told: list[SessionRef | None] = []
+        runs = AgentRuns(on_change=told.append)
+        first = background(runs, ONE, "c1", "researcher")
+        second = background(runs, ONE, "c2", "researcher")
+        third = background(runs, ONE, "c3", "writer")
+        for ref in (first, second, third):
+            ended(runs, ONE, ref)
+        told.clear()
+
+        runs.mark_told(ONE, [first.run, third.run, "nobody-1#1"])
+
+        assert [r.told for r in runs.records(ONE)] == [True, False, True]
+        assert told == [ONE]
+        runs.mark_told(ONE, [first.run])  # told already: no change
+        assert told == [ONE]
+
+    def test_told_round_trips(self):
+        runs = AgentRuns()
+        first = background(runs, ONE, "c1", "researcher")
+        second = background(runs, ONE, "c2", "researcher")
+        ended(runs, ONE, first)
+        ended(runs, ONE, second)
+        runs.mark_told(ONE, [first.run])
+        started(runs, ONE, "c3", "writer")
+        again = AgentRuns()
+
+        data = json.loads(json.dumps(runs.export(ONE)))
+        again.restore(ONE, data)
+
+        assert [run["told"] for run in data["runs"]] == [True, False, None]
+        assert [r.told for r in again.records(ONE)] == [True, False, None]
+
+    def test_a_background_run_found_working_is_interrupted_and_untold(self):
+        runs = AgentRuns()
+        working = background(runs, ONE, "c1", "researcher")
+        blocking = started(runs, ONE, "c2", "writer")
+        again = AgentRuns()
+
+        assert again.restore(ONE, runs.export(ONE)) == [working.run, blocking.run]
+
+        assert [(r.status, r.told) for r in again.records(ONE)] == [
+            (RUN_INTERRUPTED, False), (RUN_INTERRUPTED, None),
+        ]
+
+    def test_records_written_before_told_read_it_as_none(self):
+        runs = AgentRuns()
+        ref = background(runs, ONE, "c1", "researcher")
+        ended(runs, ONE, ref)
+        data = json.loads(json.dumps(runs.export(ONE)))
+        del data["runs"][0]["told"]
+        again = AgentRuns()
+
+        again.restore(ONE, data)
+
+        assert again.records(ONE)[0].told is None
+
+    @pytest.mark.parametrize("value", ["yes", 0, 1, []])
+    def test_a_told_that_does_not_read_is_records_it_cannot_read(self, value):
+        runs = AgentRuns()
+        ref = background(runs, ONE, "c1", "researcher")
+        ended(runs, ONE, ref)
+        data = json.loads(json.dumps(runs.export(ONE)))
+        data["runs"][0]["told"] = value
+
+        with pytest.raises(ValueError, match="do not read"):
+            AgentRuns().restore(ONE, data)
+
+
+class TestACancelledEndNamesWho:
+    """A cancelled end must name who cancelled it: one that does not is
+    recorded failed (its record would not read back), and logged."""
+
+    @pytest.mark.parametrize("given", [None, "nobody"])
+    def test_one_that_names_no_one_is_recorded_failed_and_still_reads_back(
+        self, monkeypatch, given
+    ):
+        from agentic_cli.workflow.agents import runs as runs_module
+
+        logged: list[tuple[str, dict]] = []
+
+        class Recorder:
+            def warning(self, event: str, **fields: Any) -> None:
+                logged.append((event, fields))
+
+        monkeypatch.setattr(runs_module, "logger", Recorder())
+        runs = AgentRuns()
+        ref = background(runs, ONE, "c1", "researcher")
+        in_turn(ONE, lambda: runs.observe(WorkflowEvent.agent_run(
+            ref, "cancelled", call_id="c1", result="Half.", error="stopped",
+            **({"cancelled_by": given} if given is not None else {}),
+        )))
+
+        (record,) = runs.records(ONE)
+        assert (record.status, record.cancelled_by, record.told) == (RUN_FAILED, None, False)
+        assert "named no one" in record.error
+        assert record.result == "Half."
+        assert [(event, fields["run"], fields["cancelled_by"]) for event, fields in logged] == [
+            ("subagent_cancel_without_who", ref.run, given),
+        ]
+        again = AgentRuns()
+        again.restore(ONE, json.loads(json.dumps(runs.export(ONE))))
+        assert [r.status for r in again.records(ONE)] == [RUN_FAILED]

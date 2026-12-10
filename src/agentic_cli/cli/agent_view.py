@@ -349,6 +349,11 @@ async def open_view(app: Any, instance: str) -> bool:
     workflow = _workflow(app)
     if workflow is None:
         return False
+    # A notice turn told while the app waits streams in its own task: the
+    # view opens once it ends, as a typed line would run after it.
+    notices = getattr(app, "_background_notices", None)
+    if notices is not None:
+        await notices.settled()
     conversation = workflow.session_ref(getattr(app, "session_id", None))
     if not await _load(app, workflow, conversation):
         return False

@@ -41,9 +41,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
+from agentic_cli.logging import Loggers
 from agentic_cli.workflow.events import EventType, WorkflowEvent
 from agentic_cli.workflow.sessions import RunRef, SessionRef, get_active_turn
 from agentic_cli.workflow.tool_summaries import delegation_summary
+
+logger = Loggers.workflow()
 
 #: A run's statuses: started, then how it works while it does, then one end.
 RUN_STARTED = "started"
@@ -171,6 +174,10 @@ class RunRecord:
         tasks: Its own last task list (the state tools' list of dicts).
         input: A follow-up's message as written; ``""`` for a first run,
             whose input is its brief.
+        told: Whether the root was told of its end: None for a blocking run
+            (its caller read its envelope) and a background run still
+            working; False once a background run has ended and no notice
+            told it yet; True once one did (``mark_told``).
     """
 
     ref: RunRef
@@ -190,6 +197,7 @@ class RunRecord:
     plan: str = ""
     tasks: list[dict[str, Any]] = field(default_factory=list)
     input: str = ""
+    told: bool | None = None
 
 
 @dataclass
@@ -390,7 +398,10 @@ class AgentRuns:
         seen makes the record and the instance too). ``AGENT_INSTANCE`` sets a
         known instance's status without a run. Any other event changes
         nothing, and neither does a working status of a run that has ended
-        or was never started.
+        or was never started. A cancelled end must name who cancelled it
+        (``cancelled_by``: ``parent``, ``user`` or ``limit``); one that does
+        not is logged and recorded ``failed``, since its record would not
+        read back.
         """
         ref = event.run
         if ref is None or ref.run is None:
@@ -447,14 +458,29 @@ class AgentRuns:
                 status=RUN_STARTED,
                 started=event.timestamp,
             )
+        error = metadata.get("error")
+        cancelled_by = metadata.get("cancelled_by")
+        if status == RUN_CANCELLED:
+            from agentic_cli.workflow.agents.envelope import CANCELLED_BY
+
+            if cancelled_by not in CANCELLED_BY:
+                # A record that does not say who cancelled it would not read
+                # back (``_run_from``): it is recorded as a failure.
+                logger.warning(
+                    "subagent_cancel_without_who", run=ref.run, cancelled_by=cancelled_by
+                )
+                status = RUN_FAILED
+                error = "cancelled, but the cancel named no one" + (f": {error}" if error else "")
+                cancelled_by = None
         record.status = status
         record.ended = event.timestamp
         record.result = metadata.get("result") or ""
-        record.error = metadata.get("error")
+        record.error = error
         record.partial = bool(metadata.get("partial"))
         record.usage = dict(metadata.get("usage") or {})
-        record.cancelled_by = metadata.get("cancelled_by")
+        record.cancelled_by = cancelled_by
         record.plan, record.tasks = own_plan_and_tasks(metadata)
+        _untold_at_end(record)
         self._number_end(conversation, ref.run)
         instance = self._instance_of(conversation, ref, metadata)
         if ref.run not in instance.runs:
@@ -483,6 +509,21 @@ class AgentRuns:
         found = [r for r in records.values() if r.ref.instance == run_or_instance]
         return found[-1] if found else None
 
+    def mark_told(self, conversation: SessionRef | None, runs: Collection[str]) -> None:
+        """Mark each of ``runs`` (run ids) of ``conversation`` told, once its notice tells the root.
+
+        Only an ended background run not told yet changes; any other is left
+        alone. The records' change is told once, when any changed.
+        """
+        changed = False
+        for run in runs:
+            record = self._records.get(conversation, {}).get(run)
+            if record is not None and record.told is False:
+                record.told = True
+                changed = True
+        if changed:
+            self._changed(conversation)
+
     def interrupt_open(
         self,
         conversation: SessionRef | None,
@@ -505,6 +546,7 @@ class AgentRuns:
             if record.status not in RUN_END_STATUSES and (record.ref.run or "") not in spare:
                 record.status = RUN_INTERRUPTED
                 record.ended = now
+                _untold_at_end(record)
                 self._number_end(conversation, record.ref.run or "")
                 known = self._instances.get(conversation, {}).get(record.ref.instance)
                 if known is not None and known.status == INSTANCE_RUNNING:
@@ -584,6 +626,7 @@ class AgentRuns:
                     record.status = RUN_INTERRUPTED
                     record.error = INTERRUPTED_ERROR
                     record.ended = max(record.started, saved)
+                    _untold_at_end(record)
                     interrupted.append(record.ref.run or "")
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"Sub-agent records that do not read: {error}") from None
@@ -709,11 +752,18 @@ def _run_value(record: RunRecord, end: int) -> dict[str, Any]:
         # An app's tool may write any value in a task: kept as JSON says it.
         "tasks": json.loads(json.dumps(record.tasks, default=str)),
         "input": record.input,
+        "told": record.told,
         "end": end,
     }
 
 
 _NONE = type(None)
+
+
+def _untold_at_end(record: RunRecord) -> None:
+    """A background run that ended and was not told yet: its notice is due."""
+    if record.mode == BACKGROUND and record.told is None:
+        record.told = False
 
 
 def _get(value: Mapping[str, Any], name: str, *kinds: type) -> Any:
@@ -801,6 +851,14 @@ def _run_from(value: Any) -> RunRecord:
     ):
         raise TypeError("a run's usage, brief or tasks")
     ended = _get(value, "ended", str, _NONE)
+    status = _get(value, "status", str)
+    cancelled_by = _get(value, "cancelled_by", str, _NONE)
+    from agentic_cli.workflow.agents.envelope import CANCELLED_BY
+
+    if status == RUN_CANCELLED and cancelled_by not in CANCELLED_BY:
+        # Its envelope names who cancelled it: a record that does not say is
+        # no record, as any other value that cannot be read.
+        raise ValueError(f"a cancelled run that names no one who cancelled it: {cancelled_by!r}")
     return RunRecord(
         ref=RunRef(
             agent=_get(value, "agent", str),
@@ -811,7 +869,7 @@ def _run_from(value: Any) -> RunRecord:
         ),
         call_id=_get(value, "call_id", str, _NONE),
         title=_get(value, "title", str),
-        status=_get(value, "status", str),
+        status=status,
         started=_time(value["started"]),
         ended=_time(ended) if ended is not None else None,
         result=_get(value, "result", str),
@@ -821,8 +879,10 @@ def _run_from(value: Any) -> RunRecord:
         brief=dict(brief),
         started_by=_get(value, "started_by", str, _NONE),
         mode=_get(value, "mode", str),
-        cancelled_by=_get(value, "cancelled_by", str, _NONE),
+        cancelled_by=cancelled_by,
         plan=_get(value, "plan", str),
         tasks=[dict(task) for task in tasks],
         input=_get(value, "input", str),
+        # Written since background runs' notices: missing in older records.
+        told=_get_new(value, "told", bool, _NONE),
     )

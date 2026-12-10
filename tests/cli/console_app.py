@@ -29,6 +29,12 @@ What the workflow answers:
 - ``delegate``: the main agent's sub-agent ``researcher-1`` runs once ("Find
   X.", "X is 42."), then ``The researcher found X.``; ``/agent researcher-1``
   opens its view.
+- ``background``: the main agent starts ``researcher-1`` in the background
+  ("Find X.") and says ``Started it in the background.``; the run works on
+  after the turn until a file named ``bg-release`` appears in the working
+  directory, then ends ("X is 42.") untold, and the manager tells the app
+  (``on_background_end``). The notice (``tell_background``) is answered
+  ``Told: <the instances it names>``.
 - anything else: ``Echo: <message>``, at once, and the call's usage: a
   4,000-token prompt against a 16,000-token trigger (``ctx 4k/16k (25%)``).
 
@@ -113,6 +119,9 @@ class ScriptedManager:
         self._results: dict[tuple[SessionRef, str], dict] = {}
         #: A ``hold`` run's wait for the line given to it.
         self._holding: asyncio.Future[str] | None = None
+        #: Told as a ``background`` run ends (``on_background_end``), and its task.
+        self._background_end: Any = None
+        self._background_runs: set[asyncio.Task[None]] = set()
         self._sessions: set[str | None] = set()
         #: Each stored conversation's messages and when it last changed.
         self._messages: dict[str, list[dict]] = {}
@@ -176,6 +185,8 @@ class ScriptedManager:
 
     async def cleanup(self) -> None:
         self.is_initialized = False
+        for task in self._background_runs:
+            task.cancel()
 
     def set_input_callback(self, callback) -> None:
         self._input_callback = callback
@@ -292,6 +303,31 @@ class ScriptedManager:
     async def tell_root(self, text, *, session_id=None, user_id=None):
         yield WorkflowEvent.text(f"Told: {text.split(';')[0]}")
 
+    def on_background_end(self, callback) -> None:
+        self._background_end = callback
+
+    def untold_background(self, session_id=None, user_id=None) -> list:
+        conversation = self.session_ref(session_id)  # one user here
+        return [r for r in self.agent_runs.records(conversation) if r.told is False]
+
+    async def tell_background(self, *, session_id=None, user_id=None):
+        untold = self.untold_background(session_id)
+        if not untold:
+            return
+        conversation = self.session_ref(session_id)
+        self.agent_runs.mark_told(conversation, [record.ref.run for record in untold])
+        yield WorkflowEvent.text("Told: " + ", ".join(r.ref.instance for r in untold))
+
+    async def _in_background(self, conversation: SessionRef, ref) -> None:
+        """A ``background`` run: it works until ``bg-release`` appears, then ends."""
+        while not Path("bg-release").exists():
+            await asyncio.sleep(0.05)
+        self._observe(conversation, WorkflowEvent.agent_run(
+            ref, "completed", call_id="c1", result="X is 42.", instance_status="idle",
+        ))
+        if self._background_end is not None:
+            self._background_end(conversation, ref)
+
     async def process(self, message: str, user_id: str, session_id: str | None = None):
         self._sessions.add(session_id)
         self._said(session_id, "user", message)
@@ -307,6 +343,18 @@ class ScriptedManager:
                 ref, "completed", call_id="c1", result="X is 42.", instance_status="idle",
             ))
             yield WorkflowEvent.text("The researcher found X.")
+        elif message == "background":
+            conversation = self.session_ref(session_id)
+            ref = self.agent_runs.run_for(conversation, None, "c1", "researcher")
+            self._observe(conversation, WorkflowEvent.agent_run(
+                ref, "started", title="Find X.", call_id="c1",
+                brief={"title": "Find X.", "objective": "Find X."},
+                started_by="agent:root", mode="background",
+            ))
+            task = asyncio.create_task(self._in_background(conversation, ref))
+            self._background_runs.add(task)
+            task.add_done_callback(self._background_runs.discard)
+            yield WorkflowEvent.text("Started it in the background.")
         elif message == "slow":
             yield WorkflowEvent.thinking("Working on it")
             await asyncio.Event().wait()  # until Ctrl+C cancels the turn
