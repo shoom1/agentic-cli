@@ -15,7 +15,10 @@ workflow controller publishes). A request first waits (``ready``), its run
   (a turn, a notice, ``/compact`` or a switch has ended:
   ``TurnLock.on_release``) outside a line or command, after each line or
   command the app took, and at the job monitor's tick (a line cleared
-  without being sent). Another conversation's waits until it is opened;
+  without being sent). Another conversation's waits until it is opened,
+  and the app says once per run where to answer it
+  (``NEEDS_YOU_ELSEWHERE``: "researcher-2 of conversation <id> needs you:
+  /resume <id> to answer it.");
 - only while the prompt runs (``running``): before, it waits for it; after
   (the app exits), until the exit's release interrupts the run.
 
@@ -45,6 +48,13 @@ if TYPE_CHECKING:
 
 logger = Loggers.cli()
 
+#: What the app says, once per run, of a background run of a conversation it
+#: left (not the open one) whose request waits: where to answer it.
+NEEDS_YOU_ELSEWHERE = (
+    "{instance} of conversation {conversation} needs you: "
+    "/resume {conversation} to answer it."
+)
+
 
 @dataclass(eq=False)
 class _Waiting:
@@ -72,6 +82,9 @@ class BackgroundInput:
         self._waiting: list[_Waiting] = []
         # Dialogs of background requests on screen now.
         self._shown = 0
+        # The runs of left conversations whose waiting request was said, by
+        # (conversation, run id): each is said once.
+        self._said: set[tuple["SessionRef | None", str]] = set()
 
     @property
     def waiting(self) -> int:
@@ -96,6 +109,7 @@ class BackgroundInput:
         self._waiting.append(waiting)
         logger.info("background_request_waits", request_id=request.request_id)
         self._show_agents()
+        self._say_where(waiting)
         try:
             await waiting.moment
         finally:
@@ -133,12 +147,33 @@ class BackgroundInput:
         raise AssertionError("unreachable: only a cancel ends the wait")  # pragma: no cover
 
     def wake(self) -> None:
-        """Let each waiting request the user can be asked now go on."""
+        """Let each waiting request the user can be asked now go on; of the
+        others, say where to answer one whose conversation was left since."""
         for waiting in list(self._waiting):
-            if not waiting.moment.done() and self._may_ask(
-                waiting.request, waiting.conversation
-            ):
+            if waiting.moment.done():
+                continue
+            if self._may_ask(waiting.request, waiting.conversation):
                 waiting.moment.set_result(None)
+            else:
+                self._say_where(waiting)
+
+    def _say_where(self, waiting: _Waiting) -> None:
+        """Say where to answer ``waiting`` when its conversation is not the
+        open one: ``/resume`` it (``NEEDS_YOU_ELSEWHERE``), once per run,
+        only while the prompt runs. Nothing else on screen says it waits:
+        the status bar counts the open conversation's runs alone."""
+        run, conversation = waiting.request.run, waiting.conversation
+        if not self._running or run is None or conversation is None:
+            return
+        if conversation.session_id == self._app._session_id:
+            return
+        key = (conversation, run.run or "")
+        if key in self._said:
+            return
+        self._said.add(key)
+        self._app.session.add_message("system", NEEDS_YOU_ELSEWHERE.format(
+            instance=run.instance, conversation=conversation.session_id,
+        ))
 
     def stop_asking(self) -> None:
         """Ask no more: the prompt has ended. ``running`` ends later, after

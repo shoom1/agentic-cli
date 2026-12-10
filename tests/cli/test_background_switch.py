@@ -45,6 +45,8 @@ STOPPED_TWO = (
     "Stopped 2 background sub-agents of the conversation you left: "
     "the memory store keeps one conversation."
 )
+#: What the app says once of a run of the conversation it left that waits on the user.
+NEEDS_YOU = f"researcher-1 of conversation {SESSION} needs you: /resume {SESSION} to answer it."
 
 
 def held_elsewhere(app, session_id: str) -> int | None:
@@ -115,6 +117,58 @@ class TestNewOnADurableStore:
 
         assert shown == [False]
         assert (project / "x.txt").read_text() == "42"
+
+    async def test_its_run_says_once_where_to_answer_it(self, make_crew, project):
+        """Two requests of one run (two calls of one answer) wait: one line,
+        and both are asked after ``/resume <id>``."""
+        crew, app = await started_and_held(
+            make_crew, store="sqlite",
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(use("write_file", "r2", path="x.txt", content="42"),
+                              use("write_file", "r3", path="y.txt", content="7")),
+                        says("Done.")],
+        )
+        shown = shown_while(app)
+        app._hold(SESSION)
+
+        async with app._background_input.running():
+            await app.start_new_session(crew.backend)
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 2)
+            app._background_input.wake()  # a tick
+            await app.process_input("/help")  # a command the app took
+            assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+            assert shown == []
+
+            await app.process_input(f"/resume {SESSION}")
+            await until(lambda: not crew.background())
+
+        assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+        assert shown == [False, False]
+        assert ((project / "x.txt").read_text(), (project / "y.txt").read_text()) == ("42", "7")
+
+    async def test_a_request_that_waited_when_its_conversation_was_left_says_it(
+        self, make_crew, project
+    ):
+        crew, app = await started_and_held(make_crew, store="sqlite")
+        shown = shown_while(app)
+        app._hold(SESSION)
+        app.session.default_buffer.text = "half a line"
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 1)  # the line holds it
+            assert NEEDS_YOU not in said(app.session, "add_message")
+
+            app.session.default_buffer.text = ""
+            await app.process_input(f"/new {crew.backend}")
+            assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+
+            await app.process_input(f"/resume {SESSION}")
+            await until(lambda: not crew.background())
+
+        assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+        assert shown == [False]
 
 
 class TestNewOnTheMemoryStore:

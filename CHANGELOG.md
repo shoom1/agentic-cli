@@ -598,12 +598,14 @@ the start of the entry's title.
   the `/resume` picker) and the input line is empty, else when the turn ends
   (the conversation's turn lock is let go: `ConversationCore.turn_lock` is a
   `TurnLock`, with `on_release(callback)`), once a line you typed or a
-  command has been handled, or at the next tick of the
-  status bar's job monitor (`JobMonitor(each_tick=)`); while one such dialog
-  shows, the main agent is told nothing (a run that ends meanwhile is told
-  when it closes, and the next waiting request is asked); in the view of the
-  run's instance at once, as in a turn; another conversation's request waits
-  until it is opened; and only while the prompt runs. It is titled for the
+  command has been handled, or at the next tick of the status bar's job
+  monitor (`JobMonitor(each_tick=)`); while one such dialog shows, the main
+  agent is told nothing (a run that ends meanwhile is told when it closes,
+  and the next waiting request is asked); in the view of the run's instance
+  at once, as in a turn; another conversation's request waits until it is
+  opened, and the CLI says once per run where to answer it ("researcher-2
+  of conversation <id> needs you: /resume <id> to answer it.",
+  `NEEDS_YOU_ELSEWHERE`); and only while the prompt runs. It is titled for the
   instance (`researcher-2 · Permission`, `researcher-2 asks`), one at a time
   with the turns' dialogs (`MessageProcessor.ask`), and Esc gives the
   dialog's default: a permission prompt denies that one call, a question

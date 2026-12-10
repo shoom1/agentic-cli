@@ -1600,16 +1600,18 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   as it goes: Ctrl+C stops showing it, not the run, `/back` leaves at once,
   and `/agent stop <id>` stops the run. `/new` and `/resume` leave background
   runs working and the conversation held, so no other process opens it,
-  until the last ends; on the memory store, which keeps one conversation,
-  `/new` stops them ("Stopped 1 background sub-agent of the conversation you
-  left: the memory store keeps one conversation."). A release (a model
-  switch, a backend switch, closing the app, with a question waiting too)
-  ends it `interrupted`, waiting up to 5 seconds, and it can be continued.
-  Its end reaches the main agent in a notice: as soon as the conversation is
-  open and idle (no turn or command running, no sub-agent's view open, the
-  input line empty), also while the app waits at the prompt, else when the
-  turn or the command ends, the CLI runs one notice turn for every
-  background run that ended since the last ("[Automatic sub-agent
+  until the last ends (a question of one waits until you open it again, and
+  the CLI says so once: "researcher-2 of conversation <id> needs you:
+  /resume <id> to answer it."); on the memory store, which keeps one
+  conversation, `/new` stops them ("Stopped 1 background sub-agent of the
+  conversation you left: the memory store keeps one conversation."). A release
+  (a model switch, a backend switch, closing the app, with a question waiting
+  too) ends it `interrupted`, waiting up to 5 seconds, and it can be
+  continued. Its end reaches the main agent in a notice: as soon as the
+  conversation is open and idle (no turn or command running, no sub-agent's
+  view open, the input line empty), also while the app waits at the prompt,
+  else when the turn or the command ends, the CLI runs one notice turn for
+  every background run that ended since the last ("[Automatic sub-agent
   notification — not written by the user]", the ask, each run's result
   envelope as JSON), whatever `job_auto_resume` says; each run is told once,
   across a restart too, and one the app closed under is named instead
