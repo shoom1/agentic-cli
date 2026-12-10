@@ -96,8 +96,10 @@ A run that waits on the user (``waiting_on_user``: a question, a permission
 prompt, ``BaseWorkflowManager.request_user_input`` and the permission
 engine) says ``input_required``, lends its slot for the wait, says
 ``queued`` once answered while it waits for its slot back (another run
-works in it), and ``running`` once it has it; a prompt no one can be shown
-(no input callback, or its turn ended) lends nothing.
+works in it), and ``running`` once it has it. One whose asking tool goes on
+from a timeout it put around the wait says ``running`` as it goes on,
+taking its slot back ahead of the runs that have not started. A prompt no
+one can be shown (no input callback, or its turn ended) lends nothing.
 
 Each ``AGENT_RUN`` is recorded (``AgentRuns.observe``) as it is made and
 reported to the turn's live events, so it reaches the turn's stream while
@@ -589,13 +591,18 @@ class _Working:
 
         A wait that starts while an earlier one waits for the slot back
         (two calls of one response that each ask) says ``input_required``
-        again: the run waits on the user.
+        again: the run waits on the user. A wait a cancel ends says
+        ``running`` only once its task goes on from the cancel (a timeout
+        the asking tool put around it), as its slot is taken back
+        (``SlotPool.lent``'s ``on_resume``), unless it asks again by then.
         """
         self.asking += 1
         self.say(RUN_INPUT_REQUIRED)
         stopped = False
         try:
-            async with self.pool.lent(self.slot, on_wait=lambda: self.say(RUN_QUEUED)):
+            async with self.pool.lent(
+                self.slot, on_wait=lambda: self.say(RUN_QUEUED), on_resume=self._goes_on
+            ):
                 yield
         except asyncio.CancelledError:
             stopped = True
@@ -604,6 +611,11 @@ class _Working:
             self.asking -= 1
             if self.asking == 0 and not stopped:
                 self.say(RUN_RUNNING)
+
+    def _goes_on(self) -> None:
+        """The run went on from a cancel that ended its wait: ``running``, unless it waits again."""
+        if self.asking == 0:
+            self.say(RUN_RUNNING)
 
 
 @dataclass
@@ -630,8 +642,10 @@ async def waiting_on_user() -> AsyncIterator[None]:
     slot back, ahead of the runs that have not started, saying ``queued``
     while it waits for it (another run holds it), and says ``running``;
     nested waits (a prompt waiting its turn behind another's, then the
-    prompt) count once. A wait a cancel ends takes nothing back: the run is
-    being stopped. Nothing in the root's own work, nor outside a run.
+    prompt) count once. A wait a cancel ends takes the slot back, and says
+    ``running``, only once the asking task goes on from it (a timeout the
+    tool put around its question); one the cancel stops takes nothing back.
+    Nothing in the root's own work, nor outside a run.
 
     Only a wait that can block belongs in it: a lent slot goes to the first
     run queued for one, which may work its whole run in it before this run

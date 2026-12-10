@@ -10177,3 +10177,97 @@ class TestALimitDuringABriefCancelOfTheRunsTask:
         )
         assert [e.metadata["status"] for e in runs_of(events)] == [RUN_STARTED, RUN_CANCELLED]
         assert [e for e in events if e.type is EventType.ERROR] == []
+
+
+@register_tool(capabilities=EXEMPT, description="Ask, and give up soon (a contract-test tool).")
+async def contract_ask_briefly() -> dict:
+    """Ask the user, as ``contract_ask`` does, but give up after 50 ms
+    (``asyncio.wait_for``), as an app's tool may, and go on."""
+    call = get_active_tool_call()
+    try:
+        answer = await asyncio.wait_for(get_service(WORKFLOW).request_user_input(UserInputRequest(
+            request_id=call.call_id if call is not None else "ask",
+            tool_name="contract_ask_briefly", prompt="Which one?",
+        )), 0.05)
+    except TimeoutError:
+        answer = None
+    return {"success": True, "answer": answer}
+
+
+class TestAQuestionItsToolGaveUpOn:
+    """An app's tool that puts a timeout around its question and goes on when
+    it fires. The run, its slot lent while it asked, takes it back as its tool
+    goes on, before its next model call, and says ``running`` again. Before,
+    it worked on to its end without a slot (another run could work in it: past
+    ``max_active``) and said ``input_required`` meanwhile."""
+
+    async def test_the_run_takes_its_slot_back_and_works_on_in_it(self, make_crew):
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_ask_briefly, contract_hold))],
+            subagents=SubAgentPolicy(max_active=1),
+            coordinator=[calls(delegate("researcher", "Ask, then hold.", "c1")), says("Done.")],
+            researcher=[calls(use("contract_ask_briefly", "r1")),
+                        calls(use("contract_hold", "r2")), says("Held.")],
+        )
+        asked: list[str] = []
+
+        async def unanswered(request: UserInputRequest) -> str:
+            asked.append(request.prompt)
+            await asyncio.Event().wait()  # the user does not answer: the tool gives up
+            return "B"  # pragma: no cover
+
+        crew.answer_with(unanswered)
+        with no_blocking_calls():
+            turn = crew.start()
+            try:
+                await asyncio.wait_for(HELD["started"].wait(), 10)
+                held = (crew.slots().free, crew.slots().waiting)
+                said = [r.status for r in crew.records()]
+            finally:
+                HELD["go"].set()
+            events = await asyncio.wait_for(turn, 10)
+
+        assert held == (0, 0)
+        assert said == [RUN_RUNNING]
+        assert asked == ["Which one?"]
+        assert working(events, RUN_INPUT_REQUIRED, RUN_QUEUED, RUN_RUNNING) == [
+            ("researcher-1", RUN_INPUT_REQUIRED), ("researcher-1", RUN_RUNNING),
+        ]
+        assert envelope_read(crew.results_read("coordinator")["c1"])["result"] == "Held."
+        assert (crew.slots().free, crew.slots().waiting) == (1, 0)
+
+    async def test_a_background_run_whose_tool_gave_up_waiting_for_its_moment_takes_its_slot_back(
+        self, make_crew
+    ):
+        """The tool's timeout fires while the request still waits for the
+        moment the user can be asked (before the permission engine's lock):
+        the background run goes on, holds its slot again and says
+        ``running``. Before, it worked on in the pool without a slot."""
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_ask_briefly, contract_hold), background=True)],
+            coordinator=[calls(delegate("researcher", "Ask, then hold.", "c1")),
+                         says("Started it.")],
+            researcher=[calls(use("contract_ask_briefly", "r1")),
+                        calls(use("contract_hold", "r2")), says("Held.")],
+        )
+        approver = Approver().install(crew)  # its moment never comes
+
+        with no_blocking_calls():
+            await asyncio.wait_for(crew.turn(), 10)
+            try:
+                await asyncio.wait_for(HELD["started"].wait(), 10)
+                slots = (crew.background_slots().free, crew.background_slots().waiting)
+                said = [r.status for r in crew.records()]
+            finally:
+                HELD["go"].set()
+            await until(lambda: not crew.background())
+
+        assert len(approver.waiting) == 1 and approver.asked == []
+        assert slots == (3, 0)
+        assert said == [RUN_RUNNING]
+        assert run_statuses(crew, "researcher-1#1") == [
+            RUN_STARTED, RUN_INPUT_REQUIRED, RUN_RUNNING, RUN_COMPLETED,
+        ]
+        assert (crew.background_slots().free, crew.background_slots().waiting) == (4, 0)
