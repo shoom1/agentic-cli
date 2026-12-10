@@ -71,6 +71,35 @@ NOT_KEPT = (
 )
 
 
+class TurnLock(asyncio.Lock):
+    """The conversation's turn lock, which tells whoever asked when it is let go.
+
+    Everything that writes to the conversation takes it (a turn, a notice,
+    ``/compact``, a view's run, a switch), so letting it go is the one
+    moment "the turn has ended" is known at: a background sub-agent's request
+    that waits for the user to be free is asked then (``on_release``).
+    The callbacks run through ``call_soon``, after a waiter that takes the
+    lock next has taken it and after the code that released it went on (a
+    notice told at the turn's end takes the lock first), so each sees the
+    state the app is left in.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._on_release: list[Callable[[], None]] = []
+
+    def on_release(self, callback: Callable[[], None]) -> None:
+        """Call ``callback`` (soon) each time the lock is let go."""
+        self._on_release.append(callback)
+
+    def release(self) -> None:
+        super().release()
+        if self._on_release:
+            loop = asyncio.get_running_loop()
+            for callback in self._on_release:
+                loop.call_soon(callback)
+
+
 @dataclass(frozen=True, slots=True)
 class Place:
     """Where a stored conversation is kept: what its lock is keyed by, beside its id.
@@ -261,7 +290,7 @@ class ConversationCore:
         #: dialog). thinking-prompt runs one input handler at a time, so it
         #: orders them against the startup resume (a task of its own) and an
         #: app's own tasks.
-        self.turn_lock = asyncio.Lock()
+        self.turn_lock = TurnLock()
         self._lock: ConversationLock | None = None
         #: The run said its conversation runs unheld (a lock that could not be
         #: taken): said once a run.

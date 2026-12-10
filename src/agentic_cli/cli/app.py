@@ -32,6 +32,7 @@ from prompt_toolkit.history import InMemoryHistory
 from thinking_prompt import AppInfo, ThinkingPromptSession, ThinkingPromptStyles
 
 from agentic_cli.cli.agent_view import AgentView, bind_ctrl_c, leave_view, open_view, start_view
+from agentic_cli.cli.background_input import BackgroundInput
 from agentic_cli.cli.background_notices import (
     ENDED_UNTOLD,
     ENDED_UNTOLD_ONE,
@@ -473,6 +474,14 @@ class BaseCLIApp:
         # Each manager the controller publishes tells the app as one of its
         # background runs ends: its notice is due.
         self._workflow_controller.on_background_end(self._background_notices.ended)
+        # Each manager's background runs ask the user through the app once
+        # it can be asked (``cli/background_input.py``); the turn lock's
+        # release is one of the moments it can.
+        background_input = self._background_input
+        self._workflow_controller.set_background_input(
+            background_input.ask, ready=background_input.ready
+        )
+        self._conversation_core.turn_lock.on_release(background_input.wake)
         self._message_processor = MessageProcessor()
         self.should_exit = False
 
@@ -728,6 +737,16 @@ class BaseCLIApp:
         if notices is None:
             notices = self.__dict__["_background_notices_made"] = BackgroundNotices(self)
         return notices
+
+    @property
+    def _background_input(self) -> BackgroundInput:
+        """How the app's background sub-agents' requests reach the user
+        (``cli/background_input.py``); made on first use (an app built with
+        ``__new__`` too)."""
+        asker = self.__dict__.get("_background_input_made")
+        if asker is None:
+            asker = self.__dict__["_background_input_made"] = BackgroundInput(self)
+        return asker
 
     @property
     def _turn_lock(self) -> asyncio.Lock:
@@ -1015,14 +1034,19 @@ class BaseCLIApp:
             return
 
         # Route to appropriate handler
-        if user_input.startswith("/"):
-            await self._handle_command(user_input)
-            if self._agent_view is not None:
-                self._agent_view.refresh()
-        elif self._agent_view is not None:
-            await self._agent_view.take(user_input)
-        else:
-            await self._handle_message(user_input)
+        try:
+            if user_input.startswith("/"):
+                await self._handle_command(user_input)
+                if self._agent_view is not None:
+                    self._agent_view.refresh()
+            elif self._agent_view is not None:
+                await self._agent_view.take(user_input)
+            else:
+                await self._handle_message(user_input)
+        finally:
+            # A view opened or left, a conversation opened, a line sent: a
+            # background request that waits for the user may be asked now.
+            self._background_input.wake()
 
     async def _handle_command(self, user_input: str) -> None:
         """Handle slash command execution.
@@ -2349,6 +2373,7 @@ class BaseCLIApp:
             conversation=lambda: (self._settings.default_user, self._session_id),
             kept_elsewhere=self._kept_elsewhere,
             tell_background=self._background_notices.due,
+            each_tick=self._background_input.wake,
         )
 
     async def run(self) -> None:
@@ -2409,7 +2434,11 @@ class BaseCLIApp:
 
             # Keep long-running jobs visible in the status bar while the
             # session runs, independent of the agent loop.
-            async with job_monitor.running(), self._background_notices.running():
+            async with (
+                job_monitor.running(),
+                self._background_notices.running(),
+                self._background_input.running(),
+            ):
                 # What --continue / --resume open, once the prompt is up.
                 opening = asyncio.create_task(self._open_on_startup())
                 try:

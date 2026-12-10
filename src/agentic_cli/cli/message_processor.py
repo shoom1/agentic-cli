@@ -417,6 +417,9 @@ class MessageProcessor:
         self._last_task_content: str | None = None
         # Held while a tool's question is on screen (see _handle_input).
         self._asking = asyncio.Lock()
+        # While a turn this processor draws runs, its question handler: a
+        # background run's request asked here goes through it (``ask``).
+        self._turn_input: "Callable[[UserInputRequest], Awaitable[str]] | None" = None
 
     def reset(self) -> None:
         """Forget the conversation's task list: a new one starts without it (``/new``).
@@ -430,6 +433,33 @@ class MessageProcessor:
         self._task_box = None
         self._last_task_progress = None
         self._last_task_content = None
+
+    async def ask(
+        self,
+        request: "UserInputRequest",
+        ui: "ThinkingPromptSession",
+        settings: "BaseSettings",
+    ) -> str:
+        """Ask the user ``request``, which comes from outside the turns this
+        processor draws: a background run's (``cli/background_input.py``).
+
+        While a turn of this processor runs (a sub-agent's view following
+        that run), it is asked as that turn's own: the events box closes
+        for the dialog and comes back after. Else in a dialog of its own,
+        one at a time with the turns' questions (``_asking``) and behind any
+        other dialog of the session (``dialog_lock``), titled for the run
+        that asks (``_prompt_user_input``).
+
+        Returns:
+            The user's answer; the dialog's default for Esc (a permission
+            prompt's denies the one call, a question's is empty).
+        """
+        handler = self._turn_input
+        if handler is not None:
+            return await handler(request)
+        async with self._asking:
+            async with dialog_lock(ui):
+                return await self._prompt_user_input(request, ui, settings.dialog_placement)
 
     def _live_task_box(self) -> "ThinkingBox | None":
         """The task box, unless there is none or it has ended.
@@ -1028,6 +1058,10 @@ class MessageProcessor:
             events_ctx = ui.start_thinking(state.get_status, content_format="ansi")
             state.thinking_started = True
 
+        # Set once the turn is over: a request asked through it from outside
+        # (``ask``) whose dialog outlives it brings no events box back.
+        turn_over = False
+
         # Set up direct callback so HITL tools can prompt the user without
         # deadlocking the workflow runner.
         async def _handle_input(request: "UserInputRequest") -> str:
@@ -1055,16 +1089,18 @@ class MessageProcessor:
                     # The asking task alone was stopped (a sub-agent run's
                     # limit, its parent, the user), not the turn: the dialog
                     # is withdrawn and the turn goes on, so its box comes back.
-                    if proc_task is not None and not proc_task.cancelling():
+                    if proc_task is not None and not proc_task.cancelling() and not turn_over:
                         _open_events_box()
                     raise
-                _open_events_box()
+                if not turn_over:
+                    _open_events_box()
                 return response
 
         # The callback is context-local, so installing and clearing it here
         # affects only this turn; no token round-trip is needed (and a manager
         # implementing the older no-argument clear stays compatible).
         workflow.set_input_callback(_handle_input)
+        outer_input, self._turn_input = self._turn_input, _handle_input
         result = TurnResult(TurnStatus.FAILED, error="turn did not run")
         proc_task: "asyncio.Task[None] | None" = None
         try:
@@ -1171,6 +1207,8 @@ class MessageProcessor:
             # Then close whatever is still open: each path above closes its
             # own, but a BaseException that is not a cancel (KeyboardInterrupt)
             # takes none of them, and a box left open outlives the turn.
+            turn_over = True
+            self._turn_input = outer_input
             _finish_events_box()
             workflow.clear_input_callback()
             # The task box ends with the turn, out of the transcript: the

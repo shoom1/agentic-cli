@@ -1,0 +1,224 @@
+"""A background sub-agent's questions and permission prompts reach the user (``cli/background_input.py``).
+
+The app is a real ``BaseCLIApp`` around a real manager, the shared contract's
+crew (``tests/workflow/test_subagents_contract.py``: ADK on ``FakeAPI``, Deep
+Agents on ``ScriptedChat``), its session a fake (``app_on``). A background
+run's request waits, ``input_required``, until the user can be asked: at
+once when no turn runs and the input line is empty, else when the turn
+ends; at once in its instance's view; while the prompt runs only. Its dialog
+is titled for the instance, and Esc (the dialog's default) denies that one
+call, or gives a question an empty answer: the run goes on.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from agentic_cli.workflow.agents import RUN_COMPLETED, RUN_INPUT_REQUIRED
+from agentic_cli.workflow.permissions.prompt import ALLOW_ONCE_CHOICE
+from tests.cli.test_background_notices import app_on, quiet_app, said  # noqa: F401 - fixture
+from tests.loop_guard import no_blocking_calls
+from tests.workflow.test_subagents_contract import (  # noqa: F401 - fixtures
+    HELD,
+    asking_background_team,
+    backend,
+    calls,
+    delegate,
+    make_crew,
+    project,
+    says,
+    until,
+    use,
+)
+
+#: The researcher's script: it holds, then writes ``x.txt`` (a permission prompt).
+WRITES_X = [calls(use("contract_hold", "r1")),
+            calls(use("write_file", "r2", path="x.txt", content="42")), says("Done.")]
+
+
+async def started_and_held(make_crew, *, coordinator=(), researcher=WRITES_X, **crew_args):
+    """A crew whose coordinator started ``researcher-1`` in the background,
+    held before it asks, and its app (the first turn typed)."""
+    crew = make_crew(
+        asking_background_team(),
+        coordinator=[calls(delegate("researcher", "Write X.", "c1")), says("Started it."),
+                     *coordinator],
+        researcher=list(researcher),
+        **crew_args,
+    )
+    app = await app_on(crew)
+    await app.process_input("Write X.")
+    await asyncio.wait_for(HELD["started"].wait(), 10)
+    return crew, app
+
+
+def shown_while(app, answer: str = ALLOW_ONCE_CHOICE) -> list[bool]:
+    """Answer each permission dialog with ``answer``; the list says, per dialog,
+    whether the turn lock was held as it showed."""
+    shown: list[bool] = []
+
+    async def dropdown_dialog(**kwargs):
+        shown.append(app._turn_lock.locked())
+        return answer
+
+    app.session.dropdown_dialog.side_effect = dropdown_dialog
+    return shown
+
+
+class TestWhenItIsAsked:
+    async def test_at_once_when_no_turn_runs_and_the_input_line_is_empty(
+        self, make_crew, project
+    ):
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+
+        async with app._background_input.running():
+            with no_blocking_calls():
+                HELD["go"].set()
+                await until(lambda: not crew.background())
+
+        assert shown == [False]
+        kwargs = app.session.dropdown_dialog.call_args.kwargs
+        assert kwargs["title"] == "researcher-1 · Permission"
+        assert kwargs["text"].startswith(
+            "researcher-1 (researcher, run 1) wants to use `write_file`:"
+        )
+        assert (project / "x.txt").read_text() == "42"
+        assert crew.records()[0].status == RUN_COMPLETED
+
+    async def test_after_the_turn_that_runs_meanwhile(self, make_crew, project):
+        crew, app = await started_and_held(
+            make_crew, coordinator=[calls(use("contract_let_go_to_ask", "c2")), says("It asks.")],
+        )
+        shown = shown_while(app)
+
+        async with app._background_input.running():
+            await app.process_input("Let it go.")  # it asks while this turn runs
+            await until(lambda: not crew.background())
+
+        assert shown == [False]  # once the turn had ended
+        assert said(app.session, "add_response")[-1] == "It asks."
+        assert (project / "x.txt").read_text() == "42"
+
+    async def test_text_on_the_input_line_waits_for_its_turn_to_end(self, make_crew, project):
+        crew, app = await started_and_held(make_crew, coordinator=[says("Noted.")])
+        shown = shown_while(app)
+        app.session.default_buffer.text = "half a line"
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+            app._background_input.wake()  # a tick
+            assert shown == []
+
+            app.session.default_buffer.text = ""  # the line sent: its turn runs
+            await app.process_input("half a line")
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+        assert said(app.session, "add_response")[-1] == "Noted."
+        assert (project / "x.txt").read_text() == "42"
+
+    async def test_when_the_turn_lock_is_let_go(self, make_crew, project):
+        """Whatever held it (a switch, a compaction, a notice), not a line the
+        prompt took: the lock's release is the moment."""
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+
+        async with app._background_input.running():
+            async with app._turn_lock:
+                HELD["go"].set()
+                await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+                assert shown == []
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+        assert (project / "x.txt").read_text() == "42"
+
+    async def test_after_a_command_the_app_took(self, make_crew, project):
+        """A line cleared without being sent is no turn: the next line or
+        command the app takes is a moment too."""
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+        app.session.default_buffer.text = "half a line"
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+            app.session.default_buffer.text = ""
+            assert shown == []  # nothing woke it yet
+
+            await app.process_input("/help")
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+
+    async def test_not_before_the_prompt_runs(self, make_crew, project):
+        crew, app = await started_and_held(make_crew)
+        shown = shown_while(app)
+
+        HELD["go"].set()
+        await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+        app._background_input.wake()
+        assert shown == []
+
+        async with app._background_input.running():
+            await until(lambda: not crew.background())
+
+        assert shown == [False]
+
+    async def test_the_status_bar_says_it_needs_you(self, make_crew):
+        crew, app = await started_and_held(make_crew)
+        app._job_monitor = app._new_job_monitor()
+        app.session.default_buffer.text = "half a line"
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: crew.records()[0].status == RUN_INPUT_REQUIRED)
+
+            assert app._workflow_controller.agents_status_segment == "agents: 1 needs you"
+
+            app.session.default_buffer.text = ""
+            app._background_input.wake()
+            await until(lambda: not crew.background())
+
+
+class TestEsc:
+    async def test_esc_denies_that_one_call_and_the_run_goes_on(self, make_crew, project):
+        crew, app = await started_and_held(
+            make_crew,
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(use("write_file", "r2", path="x.txt", content="42")),
+                        says("Not written.")],
+        )
+        app.session.dropdown_dialog.return_value = None  # Esc
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: not crew.background())
+
+        assert not (project / "x.txt").exists()
+        assert "Permission denied: no rule + user denied" in crew.results_read("researcher")["r2"]
+        (record,) = crew.records()
+        assert (record.status, record.result) == (RUN_COMPLETED, "Not written.")
+
+    async def test_esc_gives_a_question_an_empty_answer(self, make_crew):
+        crew, app = await started_and_held(
+            make_crew,
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(use("ask_clarification", "r2", question="Which dataset?")),
+                        says("No answer.")],
+        )
+        app.session.show_dialog.return_value = None  # Esc
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: not crew.background())
+
+        (dialog,) = [c.args[0] for c in app.session.show_dialog.call_args_list]
+        assert dialog.title == "researcher-1 asks"
+        assert dialog.body.startswith("researcher-1 (researcher, run 1) asks:\n\nWhich dataset?")
+        assert '"response": ""' in crew.results_read("researcher")["r2"]
+        assert crew.records()[0].result == "No answer."
