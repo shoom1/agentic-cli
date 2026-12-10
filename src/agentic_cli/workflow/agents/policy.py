@@ -128,6 +128,15 @@ class SubAgentPolicy:
             spawner's model and the framework's system prompt, startable by
             every source ``spawn_sources`` enables. False (the default): no
             such type. True needs a source.
+        background_by_default: Whether the root's delegations run in the
+            background where the type sets no ``background`` of its own: the
+            call returns a start result at once and the run's result comes
+            later, as a notice. A sub-agent's delegations are always blocking.
+        background_per_call: Whether the root's ``task`` takes a
+            ``background`` argument, the model's choice for one call.
+        max_background: How many runs may work at once in a conversation's
+            background trees (a background run and every run under it); past
+            it a start is ``queued`` and starts by itself.
     """
 
     max_active: int = 4
@@ -138,6 +147,9 @@ class SubAgentPolicy:
     spawn_sources: frozenset[str] = frozenset()
     max_spawn_depth: int = 1
     general_purpose: bool = False
+    background_by_default: bool = False
+    background_per_call: bool = False
+    max_background: int = 4
 
     def __post_init__(self) -> None:
         _check_count("SubAgentPolicy", "max_active", self.max_active, optional=False)
@@ -163,6 +175,11 @@ class SubAgentPolicy:
                 "SubAgentPolicy.general_purpose needs spawn_sources: with none, nothing could "
                 "start it."
             )
+        for name in ("background_by_default", "background_per_call"):
+            value = getattr(self, name)
+            if not isinstance(value, bool):
+                raise ValueError(f"SubAgentPolicy.{name} must be True or False, not {value!r}.")
+        _check_count("SubAgentPolicy", "max_background", self.max_background, optional=False)
 
 
 def _sources(value: object) -> frozenset[str]:

@@ -59,7 +59,7 @@ class TestTheFields:
     def test_they_follow_inherit_context(self):
         # Appended: a positional AgentConfig(...) written before them still binds.
         names = [f.name for f in dataclasses.fields(AgentConfig)]
-        assert names[-6:] == [
+        assert names[-7:-1] == [
             "inherit_context", "brief_required", "limits", "continuable",
             "spawnable_by", "model_choices",
         ]
@@ -167,6 +167,40 @@ class TestTheGraphChecks:
         configs = team(lead={"inherit_context": True, "limits": AgentLimits(timeout=1)})
         with pytest.raises(AgentGraphError, match="inherit_context"):
             validate_agent_graph(configs)
+
+
+class TestBackground:
+    """``background``: whether a delegation to the type runs in the background
+    (None: the policy's ``background_by_default``); a sub-agent's only."""
+
+    def test_none_by_default(self):
+        assert AgentConfig(name="a", prompt="p").background is None
+
+    def test_it_comes_last(self):
+        # Appended: a positional AgentConfig(...) written before it still binds.
+        assert [f.name for f in dataclasses.fields(AgentConfig)][-1] == "background"
+
+    @pytest.mark.parametrize("value", [True, False, None])
+    def test_a_sub_agent_may_set_it(self, value):
+        configs = team(researcher={"background": value})
+        assert validate_agent_graph(configs).root_name == "lead"
+
+    @pytest.mark.parametrize("value", ["yes", 1, 0])
+    def test_it_is_true_false_or_none(self, value):
+        with pytest.raises(AgentGraphError) as exc:
+            validate_agent_graph(team(researcher={"background": value}))
+        assert str(exc.value) == (
+            f"Agent 'researcher' has background {value!r}: it must be true or false."
+        )
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_the_root_sets_none(self, value):
+        with pytest.raises(AgentGraphError) as exc:
+            validate_agent_graph(team(lead={"background": value}))
+        assert str(exc.value) == (
+            "Agent 'lead' is the root agent, but sets background: they apply to a "
+            "delegation, and the root is never delegated to. Remove them from the root."
+        )
 
 
 @pytest.fixture

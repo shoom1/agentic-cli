@@ -50,6 +50,36 @@ class TestLoadAgentsFromYaml:
         message = str(exc.value)
         assert "continuable" in message and "valid boolean" in message
 
+    def test_a_background_sub_agent(self, tmp_path):
+        path = _write(
+            tmp_path,
+            """
+            agents:
+              - name: coordinator
+                instruction: Lead.
+                sub_agents: [researcher, checker]
+              - name: researcher
+                instruction: Research.
+                background: true
+              - name: checker
+                instruction: Check.
+                background: false
+            """,
+        )
+        configs = {c.name: c for c in load_agents_from_yaml(path)}
+        assert configs["researcher"].background is True
+        assert configs["checker"].background is False
+        assert configs["coordinator"].background is None
+
+    def test_a_background_that_is_not_a_bool_is_rejected(self, tmp_path):
+        path = _write(
+            tmp_path, "agents:\n  - name: a\n    instruction: hi\n    background: sometimes\n"
+        )
+        with pytest.raises(ValidationError) as exc:
+            load_agents_from_yaml(path)
+        message = str(exc.value)
+        assert "background" in message and "valid boolean" in message
+
     def test_basic_load(self, tmp_path):
         path = _write(
             tmp_path,

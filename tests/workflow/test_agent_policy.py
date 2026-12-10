@@ -197,10 +197,10 @@ class TestTheGeneralPurposeType:
     """``general_purpose``: the built-in general-purpose type, off by default,
     and only with a source that could start it."""
 
-    def test_it_is_off_by_default_and_comes_last(self):
+    def test_it_is_off_by_default_and_follows_max_spawn_depth(self):
         assert SubAgentPolicy().general_purpose is False
         # Appended: a positional SubAgentPolicy(...) written before it still binds.
-        assert [f.name for f in dataclasses.fields(SubAgentPolicy)][-1] == "general_purpose"
+        assert [f.name for f in dataclasses.fields(SubAgentPolicy)][7] == "general_purpose"
 
     @pytest.mark.parametrize("sources", [{"agent"}, {"skill"}, {"user"}])
     def test_any_source_lets_it_on(self, sources):
@@ -220,6 +220,46 @@ class TestTheGeneralPurposeType:
             SubAgentPolicy(spawn_sources={"agent"}, general_purpose=value)
         assert str(exc.value) == (
             f"SubAgentPolicy.general_purpose must be True or False, not {value!r}."
+        )
+
+
+class TestBackgroundRuns:
+    """``background_by_default``, ``background_per_call`` and ``max_background``:
+    no delegation runs in the background by default, and at most four do at once."""
+
+    def test_the_defaults(self):
+        policy = SubAgentPolicy()
+        assert (
+            policy.background_by_default, policy.background_per_call, policy.max_background
+        ) == (False, False, 4)
+
+    def test_they_come_last(self):
+        # Appended: a positional SubAgentPolicy(...) written before them still binds.
+        assert [f.name for f in dataclasses.fields(SubAgentPolicy)][-3:] == [
+            "background_by_default", "background_per_call", "max_background",
+        ]
+
+    def test_their_values_are_kept(self):
+        policy = SubAgentPolicy(
+            background_by_default=True, background_per_call=True, max_background=2
+        )
+        assert (
+            policy.background_by_default, policy.background_per_call, policy.max_background
+        ) == (True, True, 2)
+
+    @pytest.mark.parametrize("field", ["background_by_default", "background_per_call"])
+    @pytest.mark.parametrize("value", [1, 0, None, "yes"])
+    def test_a_switch_is_true_or_false(self, field, value):
+        with pytest.raises(ValueError) as exc:
+            SubAgentPolicy(**{field: value})
+        assert str(exc.value) == f"SubAgentPolicy.{field} must be True or False, not {value!r}."
+
+    @pytest.mark.parametrize("value", [0, -1, 1.0, None, "4", True])
+    def test_max_background_is_a_count(self, value):
+        with pytest.raises(ValueError) as exc:
+            SubAgentPolicy(max_background=value)
+        assert str(exc.value) == (
+            f"SubAgentPolicy.max_background must be a positive int, not {value!r}."
         )
 
 

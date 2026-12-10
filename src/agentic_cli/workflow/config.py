@@ -95,6 +95,11 @@ class AgentConfig:
             agent's ``model_settings`` and given its own context numbers
             at initialization. Empty (the default): its own model alone.
             Only on sub-agents.
+        background: Whether the root's delegation to this type runs in the
+            background (``task`` returns a start result at once and the
+            result comes later, as a notice) or blocking. None (the
+            default): the policy's ``background_by_default``. A sub-agent's
+            delegation to it is always blocking. Only on sub-agents.
     """
 
     name: str
@@ -113,6 +118,7 @@ class AgentConfig:
     continuable: bool = True
     spawnable_by: frozenset[str] | None = None
     model_choices: tuple[str, ...] = ()
+    background: bool | None = None
 
     def get_prompt(self, settings: "BaseSettings | None" = None) -> str:
         """Get the prompt string, calling the factory if the prompt is callable.
@@ -255,10 +261,11 @@ def validate_agent_graph(
     11. each agent's ``brief_required`` is a tuple (or list) of brief field
         names: ``title``, or one of ``BRIEF_FIELDS``;
     12. each agent's ``limits`` is None or an ``AgentLimits``;
-    13. each agent's ``continuable`` is True or False;
+    13. each agent's ``continuable`` is True or False, and its ``background``
+        is True, False or None;
     14. the root sets none of ``brief_required`` (beyond its default, the
-        objective), ``limits``, ``continuable`` (beyond True) and
-        ``model_choices``: it is never delegated to;
+        objective), ``limits``, ``continuable`` (beyond True),
+        ``model_choices`` and ``background``: it is never delegated to;
     15. each agent's ``model_choices`` is a tuple (or list) of texts, none
         blank and none named twice.
 
@@ -507,6 +514,12 @@ def _check_delegation_fields(config_map: dict[str, AgentConfig], root: str) -> N
             "False closes it when its run ends."
         )
 
+    for name, config in config_map.items():
+        if config.background is not None and not isinstance(config.background, bool):
+            raise AgentGraphError(
+                f"Agent {name!r} has background {config.background!r}: it must be true or false."
+            )
+
     config = config_map[root]
     on_root = [
         name
@@ -515,6 +528,7 @@ def _check_delegation_fields(config_map: dict[str, AgentConfig], root: str) -> N
             ("limits", config.limits is not None),
             ("continuable", config.continuable is False),
             ("model_choices", bool(config.model_choices)),
+            ("background", config.background is not None),
         )
         if is_set
     ]
