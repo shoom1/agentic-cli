@@ -1280,18 +1280,18 @@ the start of the entry's title.
   asks for tools is its last, its calls dropped, and the run is cancelled
   likewise (`"token limit reached"`), that answer's text its result, while
   one that asks for none ends the run as it would, completed, its result
-  whole (a model that reports no usage counts none of its own). A limit's
-  cancel stops the run also when it comes while the run's own task goes
-  through a brief cancel of its own work (an `asyncio.timeout`,
-  `asyncio.wait_for` or anyio cancel scope about to withdraw its cancel), as a
-  parent's or the user's stop does (**One sub-agent run can be cancelled
-  alone…**): `RunControl.cancel` makes no cancel of a task already being
-  cancelled, so as never to cut short the turn's Ctrl+C unwinding the run, and
-  makes it once the task works on with no cancel left, looked for after the
-  step that took the other, then every 50 ms
-  (`agentic_cli.workflow.agents.control.REARM_EVERY`); never while the turn
-  unwinds the run, nor once its work has ended (`finish`). A tool runs in a
-  task of its own on both backends, so a tool's own timeout never hides one.
+  whole (a model that reports no usage counts none of its own). A run's
+  cancel, by a limit as by its parent or the user (`RunControl.cancel`),
+  stops it also when it comes while the run's own task goes through a brief
+  cancel of its own work (an `asyncio.timeout`, `asyncio.wait_for` or anyio
+  cancel scope about to withdraw its cancel): `RunControl.cancel` makes no
+  cancel of a task already being cancelled, so as never to cut short the
+  turn's Ctrl+C unwinding the run, and makes it once the task works on with
+  no cancel left, looked for after the step that took the other, then every
+  50 ms (`agentic_cli.workflow.agents.control.REARM_EVERY`); never while the
+  turn unwinds the run, nor once its work has ended (`finish`). A tool runs
+  in a task of its own on both backends, so a tool's own timeout never hides
+  one.
   Construction refuses, with a `ValueError` naming the field, a limit that
   is not a positive int (a timeout: a positive, finite number; `True` and
   `False` are no numbers here) and a policy whose `limits` is not an
