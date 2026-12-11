@@ -15,9 +15,9 @@ workflow controller publishes). A request first waits (``ready``), its run
   (a turn, a notice, ``/compact`` or a switch has ended:
   ``TurnLock.on_release``), after each line or command the app took, and at
   the job monitor's tick (a line cleared without being sent). Another
-  conversation's waits until it is opened, and the app says once per run
-  where to answer it (``NEEDS_YOU_ELSEWHERE``: "researcher-2 of
-  conversation <id> needs you: /resume <id> to answer it.");
+  conversation's waits until it is opened, and the app says where to
+  answer it (``NEEDS_YOU_ELSEWHERE``: "researcher-2 of conversation <id>
+  needs you: /resume <id> to answer it."), once each time a run waits so;
 - only while the prompt runs (``running``): before, it waits for it; after
   (the app exits), until the exit's release interrupts the run.
 
@@ -47,8 +47,9 @@ if TYPE_CHECKING:
 
 logger = Loggers.cli()
 
-#: What the app says, once per run, of a background run of a conversation it
-#: left (not the open one) whose request waits: where to answer it.
+#: What the app says of a background run of a conversation it left (not the
+#: open one) whose request waits: where to answer it. Once until one of the
+#: run's requests is asked.
 NEEDS_YOU_ELSEWHERE = (
     "{instance} of conversation {conversation} needs you: "
     "/resume {conversation} to answer it."
@@ -82,7 +83,8 @@ class BackgroundInput:
         # Dialogs of background requests on screen now.
         self._shown = 0
         # The runs of left conversations whose waiting request was said, by
-        # (conversation, run id): each is said once.
+        # (conversation, run id): said once until one of the run's requests
+        # is asked.
         self._said: set[tuple["SessionRef | None", str]] = set()
 
     @property
@@ -126,7 +128,11 @@ class BackgroundInput:
         """
         app = self._app
         if self._running:
-            processor = self._processor_for(request, get_active_turn())
+            conversation = get_active_turn()
+            if request.run is not None:
+                # Asked: a request the run makes after it is said again.
+                self._said.discard((conversation, request.run.run or ""))
+            processor = self._processor_for(request, conversation)
             self._shown += 1
             try:
                 return await processor.ask(request, app.session, app.settings)
@@ -158,9 +164,10 @@ class BackgroundInput:
 
     def _say_where(self, waiting: _Waiting) -> None:
         """Say where to answer ``waiting`` when its conversation is not the
-        open one: ``/resume`` it (``NEEDS_YOU_ELSEWHERE``), once per run,
-        only while the prompt runs. Nothing else on screen says it waits:
-        the status bar counts the open conversation's runs alone."""
+        open one: ``/resume`` it (``NEEDS_YOU_ELSEWHERE``), once per run
+        until a request of the run is asked (``ask``), only while the prompt
+        runs. Nothing else on screen says it waits: the status bar counts
+        the open conversation's runs alone."""
         run, conversation = waiting.request.run, waiting.conversation
         if not self._running or run is None or conversation is None:
             return

@@ -1602,8 +1602,8 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   and `/agent stop <id>` stops the run. `/new` and `/resume` leave background
   runs working and the conversation held, so no other process opens it,
   until the last ends (a question of one waits until you open it again, and
-  the CLI says so once: "researcher-2 of conversation <id> needs you:
-  /resume <id> to answer it."); on the memory store, which keeps one
+  the CLI says so, once each time: "researcher-2 of conversation <id> needs
+  you: /resume <id> to answer it."); on the memory store, which keeps one
   conversation, `/new` stops them ("Stopped 1 background sub-agent of the
   conversation you left: the memory store keeps one conversation."). A release
   (a model switch, a backend switch, closing the app, with a question waiting

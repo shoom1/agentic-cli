@@ -170,6 +170,49 @@ class TestNewOnADurableStore:
         assert said(app.session, "add_message").count(NEEDS_YOU) == 1
         assert shown == [False]
 
+    async def test_a_run_that_asks_again_after_it_was_answered_says_it_again(
+        self, make_crew, project
+    ):
+        """Answered after ``/resume``, left again, then asking again: a line
+        for each waiting request, once each."""
+        crew, app = await started_and_held(
+            make_crew, store="sqlite",
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(use("write_file", "r2", path="x.txt", content="42")),
+                        calls(use("contract_hold", "r3")),
+                        calls(use("write_file", "r4", path="y.txt", content="7")),
+                        says("Done.")],
+        )
+        shown = shown_while(app)
+        app._hold(SESSION)
+
+        def lines() -> int:
+            return said(app.session, "add_message").count(NEEDS_YOU)
+
+        async with app._background_input.running():
+            await app.start_new_session(crew.backend)
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 1)  # x.txt
+            assert lines() == 1
+            HELD["go"].clear()  # the second hold waits again
+            HELD["started"].clear()
+
+            await app.process_input(f"/resume {SESSION}")  # x.txt asked and answered
+            await asyncio.wait_for(HELD["started"].wait(), 10)
+            await app.process_input(f"/new {crew.backend}")
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 1)  # y.txt
+            app._background_input.wake()  # a tick
+            await app.process_input("/help")  # a command the app took
+            assert lines() == 2
+
+            await app.process_input(f"/resume {SESSION}")
+            await until(lambda: not crew.background())
+
+        assert lines() == 2
+        assert shown == [False, False]
+        assert ((project / "x.txt").read_text(), (project / "y.txt").read_text()) == ("42", "7")
+
 
 class TestNewOnTheMemoryStore:
     async def test_new_stops_the_left_conversations_background_runs(self, make_crew, monkeypatch):

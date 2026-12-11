@@ -603,16 +603,16 @@ the start of the entry's title.
   agent is told nothing (a run that ends meanwhile is told when it closes,
   and the next waiting request is asked); in the view of the run's instance
   at once, as in a turn; another conversation's request waits until it is
-  opened, and the CLI says once per run where to answer it ("researcher-2
-  of conversation <id> needs you: /resume <id> to answer it.",
-  `NEEDS_YOU_ELSEWHERE`); and only while the prompt runs. It is titled for the
-  instance (`researcher-2 · Permission`, `researcher-2 asks`), one at a time
-  with the turns' dialogs (`MessageProcessor.ask`), and Esc gives the
-  dialog's default: a permission prompt denies that one call, a question
-  gets an empty answer, and the run goes on. Exiting with a request waiting
-  (or its dialog on screen) interrupts the run: no dialog shows after the
-  prompt, the exit's release ends it `interrupted`, and the next start names
-  it.
+  opened, and the CLI says where to answer it ("researcher-2 of
+  conversation <id> needs you: /resume <id> to answer it.",
+  `NEEDS_YOU_ELSEWHERE`), once until a request of that run is asked; and only
+  while the prompt runs. It is titled for the instance
+  (`researcher-2 · Permission`, `researcher-2 asks`), one at a time with the
+  turns' dialogs (`MessageProcessor.ask`), and Esc gives the dialog's default:
+  a permission prompt denies that one call, a question gets an empty answer,
+  and the run goes on. Exiting with a request waiting (or its dialog on
+  screen) interrupts the run: no dialog shows after the prompt, the exit's
+  release ends it `interrupted`, and the next start names it.
 - **`/new` and `/resume` while background sub-agents work.** On a durable
   store, on the same backend, they leave the conversation's background runs
   working (`/new <other backend>` or a conversation another backend keeps
