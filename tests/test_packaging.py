@@ -59,6 +59,19 @@ def test_openai_is_declared():
     )
 
 
+def test_sqlalchemy_closes_a_cancelled_read():
+    """Before 2.0.59, and from 2.1.0 to 2.1.9, SQLAlchemy leaves an aiosqlite
+    cursor open when a cancel lands during a read (sqlalchemy issue 13831):
+    the SQLite session database stays locked, and the release of background
+    runs at exit stalls on it."""
+    from packaging.requirements import Requirement
+
+    (spec,) = [s for s in _declared_dependencies() if Requirement(s).name == "sqlalchemy"]
+    requirement = Requirement(spec)
+    assert requirement.extras == {"asyncio"}
+    assert {str(s) for s in requirement.specifier} == {">=2.1.10", "<3"}
+
+
 #: The ``langgraph`` extra's floors: Deep Agents' (0.7.0). The LangChain model
 #: adapter needs what they bring: ChatAnthropic's ``reasoning_effort`` and
 #: summarized adaptive thinking, Gemini's ``reasoning_effort``, the profile's

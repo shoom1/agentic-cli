@@ -3102,6 +3102,11 @@ the start of the entry's title.
   pydantic-settings' own floor), which it now imports to read a configured
   provider's key from the app's user-level env files. pydantic-settings
   already installed it.
+- **agentic-cli needs SQLAlchemy 2.1.10** (`sqlalchemy[asyncio]>=2.1.10,<3`).
+  Earlier releases (2.0 before 2.0.59, and 2.1.0 to 2.1.9) leave an aiosqlite
+  cursor open when a cancel lands during a read (SQLAlchemy issue 13831): the
+  SQLite session database stays locked, and an exit that ends background
+  sub-agents' runs stalls on it.
 - **A Gemini cache costs a turn at most one bounded attempt.** Deleting an
   agent's old cache (ADK does so once it has expired or served 10 turns) may
   take at most 60 seconds, as creating one may; before, google-genai sent the
@@ -3182,8 +3187,8 @@ the start of the entry's title.
   `settings.set_model_role(role, ref)`, map one role.
 - **agentic-cli runs on ADK 2.** It requires `google-adk[mcp]>=2.12,<3`
   (0.6.x required `>=1.34,<2`) and `google-genai>=2.30,<3`, and declares
-  `sqlalchemy[asyncio]>=2,<3` itself, so installs pull SQLAlchemy and MCP SDK
-  2.x. ADK's `db` extra is not used: besides SQLAlchemy it brings Spanner,
+  `sqlalchemy[asyncio]>=2.1.10,<3` itself, so installs pull SQLAlchemy and MCP
+  SDK 2.x. ADK's `db` extra is not used: besides SQLAlchemy it brings Spanner,
   gRPC and Alembic, which nothing here needs. Sessions saved by 0.6.x open
   unchanged. The runner is built from an ADK `App`, which validates its name,
   so an `app_name` ADK rejects (it must start with a letter and hold only
