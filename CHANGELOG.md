@@ -1355,14 +1355,24 @@ the start of the entry's title.
   still stops the whole turn, every run
   `interrupted`. `steer(message)` gives a working run a message, added
   after its last message, as the user's, before its next model call, where
-  it stays (ADK: in its child session). A steered message is never lost:
-  one the run's transcript does not hold when the run ends (no model call
-  came after it, or the run was stopped before it was stored) goes to the
-  instance's next run, which takes it at its first model call, after its
-  own message; a closed instance's are dropped (logged). ADK counts each
-  one stored as its child session's append returns, Deep Agents once the
-  model call after it holds it. A sub-agent's dialog is withdrawn when its
-  run is stopped, and the turn goes on with its events box.
+  it stays (ADK: in its child session). A message given to a running
+  sub-agent reaches that run: if the run's work had ended when it came (it
+  came during the model call that gave the run's answer), the run goes on
+  with it, one model call more, and again while messages come, as the same
+  run (its id, its record, its limits and time limit), its result its last
+  answer (a backend's `_run_agent` asks `RunControl.finish_or_go_on()` as
+  the run's stream ends with an answer: it either finishes the run or says
+  it goes on). A steered message is never lost: one a run takes no model
+  call for (the run was stopped, or the message came during its last
+  allowed call or once it was over its token budget), or one the run was
+  stopped before it stored, goes to the instance's next run, which takes it
+  at its first model call, after its own message; a message sent once the
+  run's work has ended (`message_agent`, a line typed in the agent view)
+  starts that next run with it instead; a closed instance's are dropped
+  (logged). ADK counts each one stored as its child session's append
+  returns, Deep Agents once the model call after it holds it. A sub-agent's
+  dialog is withdrawn when its run is stopped, and the turn goes on with its
+  events box.
 - **A sub-agent's questions and permission prompts name it, on both
   backends.** `UserInputRequest.run` is the sub-agent run that asks (a
   `RunRef`; None for the root's own), filled by `request_user_input` from

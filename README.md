@@ -1551,7 +1551,9 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   interrupt=false)` sends one of its sub-agents a message, which an idle
   one runs as a follow-up (the envelope comes back as `task`'s does; one
   whose first run worked in the background runs it there, and its start
-  result comes back) and a running one gets before its next step, or, with
+  result comes back) and a running one gets before its next step (a run
+  whose work had ended when it came, during the model call that gave its
+  answer, goes on with it, one step more, as the same run), or, with
   `interrupt`, its run is stopped and a new one starts with the message;
   `stop_agent(agent, close=false)` stops its running run, leaving it idle,
   `close` also closing it and its own sub-agents (a closed one cannot be
@@ -1560,9 +1562,12 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   first lines of its result and its tokens. A sub-agent the user stopped is the
   user's to continue. A run that did not complete fully (partial, failed,
   cancelled) names the tasks it left open in its envelope (`open_tasks`),
-  so its parent can continue it; a message sent to a run that ended before
-  reading it reaches its instance's next run. The main agent's requests then
-  also list its open sub-agents, after the memory index: `<agents>`, one line
+  so its parent can continue it; a message a run could take no step for (it
+  was stopped, or the message came during its last allowed model call or
+  once it was over its token budget) reaches its instance's next run, and
+  one sent once the run's work has ended starts that next run. The main
+  agent's requests then also list its open sub-agents, after the memory
+  index: `<agents>`, one line
   each, newest first (`- researcher-2 (researcher, idle): Find X. — X is 42.`),
   `</agents>`, at most 2,000 characters. The list is taken once and kept, as
   the memory index is, so the prompt stays cached: it is taken again when the
@@ -1655,7 +1660,8 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   tokens), the prompt `researcher-2> `, and a status bar naming it, its
   status, its own `ctx` and tokens (the jobs segment kept). A line you type is
   its next run, streamed as a turn, its text the reply; a line typed while
-  that run works is given to it before its next model step. Ctrl+C stops the
+  that run works is given to it before its next model step (typed as the run
+  gives its answer, the run goes on with it, one step more). Ctrl+C stops the
   run (it is then `stopped`; your next line continues it); `/exit` while it
   works interrupts it, as quitting the app does, and leaves it `idle`, its
   parent free to continue it. `/back` prints
