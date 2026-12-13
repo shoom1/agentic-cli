@@ -4859,6 +4859,61 @@ def result_of(events: list[WorkflowEvent], call_id: str) -> WorkflowEvent:
     return found
 
 
+#: A hold of one model step: ``"before"`` or ``"after"`` the step takes its
+#: steering, and what it awaits there.
+StepHold = tuple[str, Callable[[], Awaitable[Any]]]
+
+
+@pytest.fixture
+def held_steps(monkeypatch) -> dict[tuple[str, int], StepHold]:
+    """Hold a run's model steps where it takes the messages steered to it.
+
+    ``held[(run, step)] = (when, wait)``: step ``step`` (from 1) of the run
+    ``run`` awaits ``wait()`` ``"before"`` or ``"after"`` it takes its
+    steering (``RunControl.take_steering``), so before its model call is
+    made: in each backend's before-model hook (ADK's
+    ``RunControlPlugin.before_model_callback``, Deep Agents'
+    ``RunControlMiddleware.abefore_model``). Each hold is used once.
+    """
+    from agentic_cli.workflow.adk.run_control_plugin import RunControlPlugin
+
+    held: dict[tuple[str, int], StepHold] = {}
+    steps: dict[str, int] = {}
+
+    async def around(take: Callable[[], Awaitable[Any]]) -> Any:
+        run = get_active_run()
+        hold: StepHold | None = None
+        if run is not None and run.run is not None:
+            steps[run.run] = steps.get(run.run, 0) + 1
+            hold = held.pop((run.run, steps[run.run]), None)
+        if hold is not None and hold[0] == "before":
+            await hold[1]()
+        taken = await take()
+        if hold is not None and hold[0] == "after":
+            await hold[1]()
+        return taken
+
+    plugin_hook = RunControlPlugin.before_model_callback
+
+    async def before_model_callback(self, *, callback_context, llm_request):
+        return await around(lambda: plugin_hook(
+            self, callback_context=callback_context, llm_request=llm_request
+        ))
+
+    monkeypatch.setattr(RunControlPlugin, "before_model_callback", before_model_callback)
+    try:
+        from agentic_cli.workflow.deepagents.middleware import RunControlMiddleware
+    except ImportError:  # pragma: no cover - the deepagents extra is not installed
+        return held
+    node_hook = RunControlMiddleware.abefore_model
+
+    async def abefore_model(self, state, runtime):
+        return await around(lambda: node_hook(self, state, runtime))
+
+    monkeypatch.setattr(RunControlMiddleware, "abefore_model", abefore_model)
+    return held
+
+
 class TestTheParentsTools:
     async def test_offered_with_follow_ups_to_every_agent_with_sub_agents(self, make_crew):
         crew = make_crew(
@@ -4906,11 +4961,16 @@ class TestTheParentsTools:
         ]
 
     async def test_two_to_one_idle_one_in_one_answer_start_one_run_and_steer_the_other(
-        self, make_crew
+        self, make_crew, held_steps
     ):
         """One run per instance: the first claims it as it starts its run, the
         second is steered into that run before its first model call, and
-        both calls get a result."""
+        both calls get a result.
+
+        Which of the two starts the run is the order the parallel calls
+        reach ``Delegations.message`` in (on Deep Agents a thread pool's), and
+        so is whether the other comes before the run's first model call: the
+        run's first step waits here until a message is steered to it."""
         crew = make_crew(
             parent_team(), subagents=FOLLOWING,
             coordinator=[calls(delegate("researcher", "Find X.", "c1")),
@@ -4918,6 +4978,9 @@ class TestTheParentsTools:
                                message("researcher-1", "Find Z.", "c3")),
                          says("Done.")],
             researcher=[says("X is 42."), says("Y is 7; Z is 9.")],
+        )
+        held_steps[("researcher-1#2", 1)] = (
+            "before", lambda: until(lambda: bool(crew.control("researcher-1#2").unstored())),
         )
 
         await crew.turn()
