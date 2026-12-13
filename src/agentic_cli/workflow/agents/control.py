@@ -32,10 +32,18 @@ the run's own task, and hands it to the backend's hook as
   past a limit is made, and nothing the model asked for runs after it. A
   model that reports no usage counts none of its own.
 - ``steer(message)`` gives the run a message, which its next model call
-  (``take_steering``) adds after its last message, as a user's. A message
-  stays unstored until its backend says the run's transcript holds it
-  (``stored``); ``Delegations`` gives the unstored ones (``unstored``) to
-  the instance's next run, so a message is never lost.
+  (``take_steering``) adds after its last message, as a user's. One that
+  comes during the model call that ends the run's work has no call after
+  it: as the run's stream ends with an answer, its hook asks
+  ``finish_or_go_on``, and the run goes on for a message that waits
+  untaken, its next model call taking it, while it may make one (not
+  cancelled, at its step limit or over its token budget; a run that failed
+  does not ask); else its work ends there (``finish``), in the same step.
+  The result of a run that went on is each answer it ended with, in order
+  (``joined_answers``). A message stays unstored until its backend says the
+  run's transcript holds it (``stored``); ``Delegations`` gives the
+  unstored ones (``unstored``) to the instance's next run, so a message is
+  never lost.
 - ``tools`` narrows the run: the backend offers the model only those (and
   ``KEPT_TOOLS``), and answers a call of any other as one of a tool the
   agent does not have; ``keeps(tool)`` says whether the run may use it.
@@ -76,6 +84,22 @@ KEPT_TOOLS = frozenset({
     "save_plan", "get_plan", "save_tasks", "get_tasks",
     "task", "message_agent", "stop_agent", "check_agents",
 })
+
+
+#: What joins the answers of a run that went on (``finish_or_go_on``) in its
+#: result: a blank line.
+ANSWERS_JOINED_BY = "\n\n"
+
+
+def joined_answers(answers: Iterable[str]) -> str:
+    """A run's result text: each answer it ended with, in order, ``ANSWERS_JOINED_BY``
+    between them, an empty one left out.
+
+    A run that never went on ended with one answer, which is its result as
+    it is. One that went on (a message steered during the model call that
+    ended its work) ended with one more each time; none of them is lost.
+    """
+    return ANSWERS_JOINED_BY.join(answer for answer in answers if answer)
 
 
 def configured_tool_names(tools: Iterable[Any]) -> frozenset[str]:
@@ -150,6 +174,8 @@ class RunControl:
         self._cancelled_task = False
         # Whether the hook said the run's work has ended (finish()).
         self._finished = False
+        # The model calls made when the run last went on (finish_or_go_on()).
+        self._went_on_at: int | None = None
 
     def keeps(self, tool: str) -> bool:
         """Whether the run may use ``tool``: all of them unless narrowed, then its
@@ -195,7 +221,8 @@ class RunControl:
     def finish(self) -> None:
         """In the run's task: its work has ended, so no cancel stops it from now on.
 
-        A hook calls it as the run's stream ends, before it reads back what
+        A hook calls it as the run's stream ends (through ``finish_or_go_on``
+        when the run answered), before it reads back what
         the run did (ADK reads its child session's state): a limit or a stop
         that lands during that read would otherwise end the run
         ``cancelled`` and lose an answer it has made. A cancel the run's
@@ -203,6 +230,44 @@ class RunControl:
         is not the control's, and still stops the read.
         """
         self._finished = True
+
+    def finish_or_go_on(self) -> bool:
+        """In the run's task, as its stream ends with an answer: finish it, or go on.
+
+        The run goes on when a message steered to it waits untaken (it came
+        during the model call that ended its work: no model call came after
+        it to take it) and the run may make another model call: its work has
+        not ended already (``finish``), it is not cancelled (its parent, the
+        user, a limit; nor is its task going through a cancel, its turn's),
+        its last allowed call has not been made (its step limit,
+        ``final_call``), it is not over its token budget, and a model call
+        came since it last went on (one that made none would go on for
+        ever). Then the backend runs the run on, on
+        its transcript, and its next model call takes the messages
+        (``take_steering``), as a steer between tool calls is taken; it asks
+        again as that stream ends. Otherwise the run's work has ended
+        (``finish``), in this same step: a message that comes after it finds
+        the run ``stopping`` (``Delegations`` waits for its end and starts a
+        follow-up), and one that waits untaken here is left unstored for the
+        instance's next run.
+
+        Returns:
+            True when the run goes on; False when its work has ended.
+        """
+        if (
+            self._steering
+            and not self._finished
+            and self.cancelled is None
+            and not (self._task is not None and self._task.cancelling())
+            and not self._final
+            and not self.at_step_limit
+            and not self._past_token_limit()
+            and self._calls != self._went_on_at
+        ):
+            self._went_on_at = self._calls
+            return True
+        self.finish()
+        return False
 
     def own_cancel(self) -> bool:
         """In the run's task, handling a ``CancelledError``: whether it is the run's own cancel.
@@ -296,14 +361,18 @@ class RunControl:
         either way.
         """
         self._tokens += input_tokens + output_tokens
-        limit = self.limits.max_tokens
-        if limit is None or self.cancelled is not None or not calls:
-            return
-        side = self._side_tokens() if self._side_tokens is not None else 0
-        if self._tokens + side <= limit:
+        if self.cancelled is not None or not calls or not self._past_token_limit():
             return
         self.cancelled = (LIMIT, TOKEN_LIMIT_ERROR)
         self._final = True
+
+    def _past_token_limit(self) -> bool:
+        """Whether the run's own tokens and ``side_tokens`` are past ``max_tokens``."""
+        limit = self.limits.max_tokens
+        if limit is None:
+            return False
+        side = self._side_tokens() if self._side_tokens is not None else 0
+        return self._tokens + side > limit
 
     @property
     def stopping(self) -> bool:

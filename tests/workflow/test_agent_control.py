@@ -15,6 +15,7 @@ import functools
 import pytest
 
 from agentic_cli.workflow.agents.control import (
+    ANSWERS_JOINED_BY,
     KEPT_TOOLS,
     LIMIT,
     PARENT_CAUSE,
@@ -23,6 +24,7 @@ from agentic_cli.workflow.agents.control import (
     TOKEN_LIMIT_CAUSE,
     RunControl,
     configured_tool_names,
+    joined_answers,
 )
 from agentic_cli.workflow.agents.envelope import TIME_LIMIT_ERROR, TOKEN_LIMIT_ERROR
 from agentic_cli.workflow.agents.policy import AgentLimits
@@ -507,6 +509,127 @@ class TestWhyItStopped:
         assert (PARENT_CAUSE, TIME_LIMIT_CAUSE, TOKEN_LIMIT_CAUSE) == (
             "its parent", "its time limit", "its token limit",
         )
+
+
+class TestFinishOrGoOn:
+    """As the run's work ends (``finish_or_go_on``): it goes on while a message
+    steered to it waits untaken and it may make another model call; else its
+    work has ended (``finish``), in the same step."""
+
+    def test_with_no_message_waiting_its_work_has_ended(self):
+        made = control()
+        made.model_call()
+
+        assert made.finish_or_go_on() is False
+        assert made.stopping is True
+
+    def test_a_message_waiting_untaken_makes_it_go_on_until_none_waits(self):
+        made = control()
+        made.model_call()
+        made.steer("Also give Z.")
+
+        assert made.finish_or_go_on() is True
+        assert made.stopping is False
+        # Its next model call takes the message, and another comes meanwhile.
+        assert made.take_steering() == ["Also give Z."]
+        made.model_call()
+        made.stored()
+        made.steer("In metric units.")
+        assert made.finish_or_go_on() is True
+        made.take_steering()
+        made.model_call()
+        made.stored()
+
+        assert made.finish_or_go_on() is False
+        assert (made.stopping, made.unstored()) == (True, [])
+
+    def test_a_message_its_last_call_took_is_no_reason(self):
+        made = control()
+        made.steer("Also give Z.")
+        made.take_steering()
+        made.model_call()
+
+        assert made.finish_or_go_on() is False
+
+    def test_once_its_work_has_ended_a_message_is_left_for_the_next_run(self):
+        made = control()
+        made.model_call()
+        assert made.finish_or_go_on() is False
+
+        made.steer("Too late.")  # Delegations refuses it once stopping; here it waits
+
+        assert made.unstored() == ["Too late."]
+
+    @pytest.mark.parametrize("why", ["cancelled", "step_limit", "token_budget"])
+    def test_a_run_that_may_make_no_more_calls_does_not_go_on(self, why):
+        """Cancelled (its parent, the user, a limit), at its step limit (its
+        last allowed call answered), or over its token budget (an answer past
+        it that makes no call is its result): its work ends, the message
+        left unstored for the instance's next run."""
+        made = control(max_model_calls=2, max_tokens=100)
+        made.model_call()
+        if why == "cancelled":
+            made.cancel(by="parent", error="no longer needed")
+        elif why == "step_limit":
+            made.model_call()
+        else:
+            made.used(90, 20, calls=False)
+        made.steer("Also give Z.")
+
+        assert made.finish_or_go_on() is False
+        assert made.stopping is True
+        assert made.unstored() == ["Also give Z."]
+
+    async def test_a_task_its_turn_is_cancelling_does_not_go_on(self):
+        made = control()
+        seen: dict = {}
+
+        async def run() -> None:
+            made.model_call()
+            made.steer("Also give Z.")
+            asyncio.current_task().cancel()  # the turn's (Ctrl+C), not yet delivered
+            seen["goes on"] = made.finish_or_go_on()
+            await asyncio.sleep(0)
+
+        task = asyncio.create_task(run())
+        made.bind(task)
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert seen == {"goes on": False}
+
+    def test_a_run_whose_work_has_ended_never_goes_on(self):
+        """A hook that finished the run (``finish``) before it asks: the run is
+        stopping (no steer, no cancel reaches it), so it must not work on."""
+        made = control()
+        made.finish()
+        made.steer("Also give Z.")
+
+        assert made.finish_or_go_on() is False
+        assert made.unstored() == ["Also give Z."]
+
+    def test_a_step_that_made_no_model_call_does_not_go_on_again(self):
+        """The backend went on and its stream ended without a model call (none
+        took the message): its work ends rather than going on for ever."""
+        made = control()
+        made.model_call()
+        made.steer("Also give Z.")
+        assert made.finish_or_go_on() is True
+
+        assert made.finish_or_go_on() is False
+        assert made.unstored() == ["Also give Z."]
+
+
+class TestJoinedAnswers:
+    """A run that went on: its result is each answer it ended with, in order."""
+
+    def test_a_blank_line_between_them_and_none_empty(self):
+        assert ANSWERS_JOINED_BY == "\n\n"
+        assert joined_answers(["Y is 7.", "", "Z is 9."]) == "Y is 7.\n\nZ is 9."
+
+    def test_one_answer_is_itself(self):
+        assert joined_answers(["Y is 7."]) == "Y is 7."
+        assert joined_answers([]) == ""
 
 
 class TestStopping:

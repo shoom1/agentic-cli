@@ -1741,7 +1741,9 @@ class BaseWorkflowManager(ABC):
         shared state ``run.state`` (the outside-content mark: its
         plan and tasks start empty for an instance's first run; a follow-up
         continues its own), reports the run's events to the turn's
-        live events as they are made, and returns its last answer, its
+        live events as they are made, and returns its last answer (each
+        answer it ended with, in order, for a run that went on:
+        ``joined_answers``), its last answer's
         outcome, the shared state it changed and its own last plan and tasks
         (``RunAnswer.plan``, ``RunAnswer.tasks``). A failed model call is
         answered (``RunAnswer.error``: the provider's reason,
@@ -1752,12 +1754,18 @@ class BaseWorkflowManager(ABC):
         no result. A cancel stops the run; the
         run's own (``run.control.own_cancel()``: a limit's, its parent's,
         the user's) returns what it has, its last text and the shared state
-        it changed, and any other (its turn's) raises. Once the run's work
-        has ended, before anything it awaits to read what the run did, it
-        calls ``run.control.finish()``, so a cancel of the run alone then
-        loses nothing. ``run.control`` keeps its limits at its model calls
-        (each backend's in its sub-agents' stacks). A run narrowed to some of
-        its type's tools (``run.control.tools``) is offered only those and the
+        it changed, and any other (its turn's) raises. As the run's stream
+        ends with an answer it asks ``run.control.finish_or_go_on()``: while
+        a message steered to the run during its last model call waits, the
+        run goes on, on its transcript with no input of its own, and its
+        next model call takes the message (a stream that ended without an
+        answer, waiting on a call, does not ask); else, and after a failure or the
+        run's own cancel (``run.control.finish()``), its work has ended,
+        before anything it awaits to read what the run did, so a cancel of
+        the run alone then loses nothing. ``run.control`` keeps its limits
+        at its model calls (each backend's in its sub-agents' stacks). A run
+        narrowed to some of its type's tools (``run.control.tools``) is
+        offered only those and the
         tools every run keeps (``KEPT_TOOLS``), and a call of another is
         answered as one of a tool the agent does not have
         (``unknown_tool_result``). A run of the built-in ``general_purpose``
