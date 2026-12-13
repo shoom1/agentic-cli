@@ -19,7 +19,7 @@ wording) reaches ``OverflowPlugin.on_model_error_callback``:
   covers nothing the request holds. The request is then retried with its
   oldest whole turns left out down to half the budget
   (``fit_guard_plugin.drop_turns``); a sub-agent run's task message, its
-  invocation's user content, is never among them, nor its instance's brief
+  invocation's user content (``task_of``), is never among them, nor its instance's brief
   (``keep_task``).
 - The retry is built from the request as the fit guard saw it
   (``FitGuardPlugin.request_as_seen``, this call's own copy, never a parallel
@@ -78,6 +78,7 @@ from agentic_cli.workflow.adk.fit_guard_plugin import (
     overhead_tokens,
     protected_head,
     report_trim,
+    task_of,
 )
 from agentic_cli.workflow.context import (
     OVERFLOW_ERROR_CODE,
@@ -180,7 +181,7 @@ class OverflowPlugin(BasePlugin):
                 request.contents,
                 target_tokens=budget.budget // 2 - overhead_tokens(request, kind),
                 kind=kind,
-                task=callback_context.user_content if self._keep_task else None,
+                task=task_of(callback_context) if self._keep_task else None,
                 brief=brief_of(callback_context.session.events) if self._keep_task else None,
             )
         if not dropped:

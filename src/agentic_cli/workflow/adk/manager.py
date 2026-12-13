@@ -57,7 +57,7 @@ from agentic_cli.workflow.adk.compaction import (
     compact_session,
 )
 from agentic_cli.workflow.adk.event_processor import ADKEventProcessor
-from agentic_cli.workflow.adk.fit_guard_plugin import FitGuardPlugin
+from agentic_cli.workflow.adk.fit_guard_plugin import RUN_TASK, FitGuardPlugin
 from agentic_cli.workflow.adk.interrupted_calls_plugin import (
     InterruptedCallsPlugin,
     left_open,
@@ -89,7 +89,7 @@ from agentic_cli.workflow.adk.task_tool import (
     inherited_events,
 )
 from agentic_cli.workflow.adk.tool_result_cap_plugin import ToolResultCapPlugin
-from agentic_cli.workflow.agents.control import KEPT_TOOLS
+from agentic_cli.workflow.agents.control import KEPT_TOOLS, joined_answers
 from agentic_cli.workflow.agents.delegate import (
     AgentRun,
     RunAnswer,
@@ -1795,17 +1795,22 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         A cancel of the run alone (its control's: a limit, its parent or the
         user) stops it so too, and it returns what it has: the last text it
         wrote and the shared keys it changed; ``Delegations`` ends it
-        cancelled. A stream that ends with its answer while a message steered
-        to it during that model call waits untaken
-        (``RunControl.finish_or_go_on``) is followed by another invocation on
-        its child session, with no message of its own: its first model call
-        takes the message (``RunControlPlugin``), and so on until none waits;
-        the run's answer and outcome are its last answer's. Once its stream
-        has ended otherwise its work is done (``RunControl.finish``): a
-        cancel of the run alone while its state is read back does nothing.
+        cancelled. A stream that ends with its answer (``processor.answered``:
+        not an invocation that ended waiting on a long-running or client
+        call) while a message steered to it during that model call waits
+        untaken (``RunControl.finish_or_go_on``) is followed by another
+        invocation on its child session, with no message of its own: its
+        first model call takes the message (``RunControlPlugin``), and so on
+        until none waits. Those invocations keep its task message in a
+        trimmed request as its first does (``fit_guard_plugin.RUN_TASK``).
+        Its text is each answer it ended with, in order (``joined_answers``),
+        its outcome its last answer's. Once its stream has ended otherwise
+        its work is done (``RunControl.finish``): a cancel of the run alone
+        while its state is read back does nothing.
 
         Returns:
-            Its last answer with text, that answer's outcome mark, the shared
+            Its last answer with text (each one it ended with, for a run that
+            went on), that answer's outcome mark, the shared
             keys it changed and its own plan and tasks as it left them (read
             back from its child session's state); or,
             for a reply that is no answer, the error it is and its code; or,
@@ -1864,9 +1869,14 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         key = (conversation, run.ref.run or "")
         if chosen is not None:
             self._chosen_runs[key] = chosen
-        new_message: types.Content | None = types.Content(
+        task = types.Content(
             role="user", parts=[types.Part.from_text(text=run.message)]
         )
+        new_message: types.Content | None = task
+        # The answers it ended with before each step it went on to.
+        given: list[str] = []
+        # Its task message, for the steps it goes on to with none of their own.
+        task_set = RUN_TASK.set(task)
         try:
             while True:
                 stream = runner.run_async(
@@ -1887,16 +1897,21 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
                             item, conversation.session_id
                         ):
                             live_events.report(event)
-                # Its work has ended, unless it answered and a message steered
-                # to it came during its last model call: then it goes on, in
-                # another invocation on its child session with no message of
-                # its own (ADK appends none), and its next model call takes
-                # the message (RunControlPlugin), stored there once. Its
-                # outcome is that of its last answer.
-                if processor.failure is not None or not run.control.finish_or_go_on():
+                # Its work has ended, unless it answered (an invocation can end
+                # waiting on a long-running or client call) and a message
+                # steered to it came during its last model call: then it goes
+                # on, in another invocation on its child session with no
+                # message of its own (ADK appends none), and its next model
+                # call takes the message (RunControlPlugin), stored there
+                # once. Its outcome is that of its last answer.
+                if (
+                    processor.failure is not None
+                    or not processor.answered
+                    or not run.control.finish_or_go_on()
+                ):
                     break
                 new_message, state_delta = None, None
-                processor.outcome = None
+                given.append(processor.take_answer())
         except asyncio.CancelledError:
             # The run's own cancel has stopped it as above; any other (its
             # turn's) goes on.
@@ -1909,15 +1924,18 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
             raised = _plugin_cause(error) if isinstance(error, RuntimeError) else error
             logger.debug("subagent_failed", run=run.ref.run, exc_info=raised)
         finally:
+            RUN_TASK.reset(task_set)
             self._chosen_runs.pop(key, None)
             self._report_raw_log()
         # Its work has ended: a limit or a stop landing during the read of
         # its state below must not discard the answer it made. A stream that
         # answered finished it above; a failure or its own cancel, here.
         run.control.finish()
+        # Each answer it ended with, the last text it wrote last.
+        text = joined_answers([*given, processor.answer])
         failure = processor.failure if run.control.cancelled is None else None
         if raised is None and failure is not None and failure[1] == OVERFLOW_ERROR_CODE:
-            raise RunFailed(failure[0], code=failure[1], text=processor.answer)
+            raise RunFailed(failure[0], code=failure[1], text=text)
         state: Mapping[str, Any] = {}
         try:
             ended = await self._session_service.get_session(
@@ -1935,16 +1953,13 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         own: dict[str, Any] = {"plan": plan, "tasks": tasks}
         if raised is not None:
             return RunAnswer(
-                text=processor.answer, error=failure_reason(raised),
+                text=text, error=failure_reason(raised),
                 error_code=type(raised).__name__, **own,
             )
         if failure is not None:
-            return RunAnswer(
-                text=processor.answer, error=failure[0], error_code=failure[1], **own
-            )
+            return RunAnswer(text=text, error=failure[0], error_code=failure[1], **own)
         return RunAnswer(
-            text=processor.answer, outcome=processor.outcome, state=_changed(state, start),
-            **own,
+            text=text, outcome=processor.outcome, state=_changed(state, start), **own,
         )
 
     def _chosen_model(self, agent: str | None) -> "ResolvedModel | None":

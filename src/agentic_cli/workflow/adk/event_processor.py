@@ -199,6 +199,10 @@ class ADKEventProcessor:
         self.outcome: str | None = None
         #: Why that run failed: ``(error, code)``, None while it has not.
         self.failure: tuple[str, str] | None = None
+        #: Whether that run's last event is an answer: its model replied with
+        #: no function call, and nothing waits on a long-running or client
+        #: call (False before any, and for an invocation that ended waiting).
+        self.answered = False
 
     @property
     def model(self) -> str:
@@ -215,6 +219,16 @@ class ADKEventProcessor:
     @on_event.setter
     def on_event(self, value: Callable[[WorkflowEvent], WorkflowEvent | None] | None) -> None:
         self._on_event = value
+
+    def take_answer(self) -> str:
+        """A sub-agent run's answer so far, which its next one follows.
+
+        For a run that goes on (``RunControl.finish_or_go_on``): the answer
+        it ended with, taken; its answer, outcome and whether it answered
+        start again, as the next invocation's events say.
+        """
+        answer, self.answer, self.outcome, self.answered = self.answer, "", None, False
+        return answer
 
     def start_turn(self) -> None:
         """Forget the task list reported: a turn reports the first one it sees."""
@@ -299,7 +313,8 @@ class ADKEventProcessor:
                 yield progress
 
     def _keep_run_end(self, adk_event: Any) -> None:
-        """Keep what ``adk_event`` says of the run's end: its answer, its outcome, its failure."""
+        """Keep what ``adk_event`` says of the run's end: its answer, its outcome, its
+        failure, and whether it is an answer (``answered``)."""
         if self._agent(adk_event) is None or getattr(adk_event, "partial", False):
             return
         outcome = (getattr(adk_event, "custom_metadata", None) or {}).get(OUTCOME_KEY)
@@ -315,6 +330,12 @@ class ADKEventProcessor:
             return
         content = getattr(adk_event, "content", None)
         parts = (content.parts if content is not None else None) or []
+        waits = bool(getattr(adk_event, "long_running_tool_ids", None))
+        if parts or waits or code == _NO_CONTENT:
+            # An event that says nothing (a state change alone) changes nothing.
+            self.answered = not waits and not any(
+                part.function_call or part.function_response for part in parts
+            )
         text = "".join(part.text for part in parts if part.text and not part.thought)
         if text.strip():
             self.answer = text.rstrip()

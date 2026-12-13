@@ -4860,8 +4860,14 @@ def result_of(events: list[WorkflowEvent], call_id: str) -> WorkflowEvent:
 
 
 #: A hold of one model step: ``"before"`` or ``"after"`` the step takes its
-#: steering, and what it awaits there.
+#: steering, or in its model ``"call"``, and what it awaits there.
 StepHold = tuple[str, Callable[[], Awaitable[Any]]]
+
+
+@register_tool(capabilities=EXEMPT, description="Start work that ends later (a contract-test tool).")
+def contract_later() -> dict | None:
+    """Start the work; its result comes later (nothing now: a long-running call waits)."""
+    return None
 
 
 @pytest.fixture
@@ -4873,14 +4879,20 @@ def held_steps(monkeypatch) -> dict[tuple[str, int], StepHold]:
     steering (``RunControl.take_steering``), so before its model call is
     made: in each backend's before-model hook (ADK's
     ``RunControlPlugin.before_model_callback``, Deep Agents'
-    ``RunControlMiddleware.abefore_model``). Each hold is used once.
+    ``RunControlMiddleware.abefore_model``); or in its model ``"call"``,
+    once the messages it took are stored and before the model answers (ADK:
+    after that hook, which stores them; Deep Agents: inside
+    ``RunControlMiddleware.awrap_model_call``, past its ``stored()``). Each
+    hold is used once.
     """
     from agentic_cli.workflow.adk.run_control_plugin import RunControlPlugin
 
     held: dict[tuple[str, int], StepHold] = {}
     steps: dict[str, int] = {}
+    # A run's "call" hold, for its model call on Deep Agents.
+    in_call: dict[str, Callable[[], Awaitable[Any]]] = {}
 
-    async def around(take: Callable[[], Awaitable[Any]]) -> Any:
+    async def around(take: Callable[[], Awaitable[Any]], *, stored_here: bool) -> Any:
         run = get_active_run()
         hold: StepHold | None = None
         if run is not None and run.run is not None:
@@ -4889,8 +4901,10 @@ def held_steps(monkeypatch) -> dict[tuple[str, int], StepHold]:
         if hold is not None and hold[0] == "before":
             await hold[1]()
         taken = await take()
-        if hold is not None and hold[0] == "after":
+        if hold is not None and (hold[0] == "after" or (hold[0] == "call" and stored_here)):
             await hold[1]()
+        elif hold is not None and hold[0] == "call":
+            in_call[run.run] = hold[1]
         return taken
 
     plugin_hook = RunControlPlugin.before_model_callback
@@ -4898,7 +4912,7 @@ def held_steps(monkeypatch) -> dict[tuple[str, int], StepHold]:
     async def before_model_callback(self, *, callback_context, llm_request):
         return await around(lambda: plugin_hook(
             self, callback_context=callback_context, llm_request=llm_request
-        ))
+        ), stored_here=True)
 
     monkeypatch.setattr(RunControlPlugin, "before_model_callback", before_model_callback)
     try:
@@ -4906,11 +4920,25 @@ def held_steps(monkeypatch) -> dict[tuple[str, int], StepHold]:
     except ImportError:  # pragma: no cover - the deepagents extra is not installed
         return held
     node_hook = RunControlMiddleware.abefore_model
+    model_hook = RunControlMiddleware.awrap_model_call
 
     async def abefore_model(self, state, runtime):
-        return await around(lambda: node_hook(self, state, runtime))
+        return await around(lambda: node_hook(self, state, runtime), stored_here=False)
+
+    async def awrap_model_call(self, request, handler):
+        run = get_active_run()
+        wait = in_call.pop(run.run, None) if run is not None and run.run else None
+        if wait is None:
+            return await model_hook(self, request, handler)
+
+        async def held_handler(request):
+            await wait()
+            return await handler(request)
+
+        return await model_hook(self, request, held_handler)
 
     monkeypatch.setattr(RunControlMiddleware, "abefore_model", abefore_model)
+    monkeypatch.setattr(RunControlMiddleware, "awrap_model_call", awrap_model_call)
     return held
 
 
@@ -5343,7 +5371,9 @@ class TestAMessageSteeredInARunsLastStep:
     model call comes after it to take it) reaches that run: its work ends
     with the message untaken, so the run goes on, its next model call taking
     it as a steer between tool calls is taken, and again for one steered
-    then. A run that takes no more steps (at its step limit, over its token
+    then; its result is each answer it ended with, in order, a blank line
+    between (``ANSWERS_JOINED_BY``), its outcome its last answer's. A run that
+    takes no more steps (stopped, failed, at its step limit, over its token
     budget) ends, and the message reaches the instance's next run; one that
     comes once the run's work has ended starts a follow-up."""
 
@@ -5383,11 +5413,14 @@ class TestAMessageSteeredInARunsLastStep:
         assert crew.last_message("researcher", 2) == "Find Z."
         assert bodies[2].count("Find Z.") == 1
         assert crew.message_count("researcher", 2) == crew.message_count("researcher", 1) + 2
-        # One run: its result is its last text.
+        # One run: its result is both answers it ended with, in order.
         assert envelope_read(read["c2"]) == {
             "success": True, "agent": "researcher-1", "run": "researcher-1#2",
-            "status": RUN_COMPLETED, "partial": False, "result": "Z is 9.", "error": None,
+            "status": RUN_COMPLETED, "partial": False, "result": "Y is 7.\n\nZ is 9.",
+            "error": None,
         }
+        (record,) = [r for r in crew.records() if r.ref.run == "researcher-1#2"]
+        assert record.result == "Y is 7.\n\nZ is 9."
         assert [e.metadata["status"] for e in runs_of(events)
                 if e.run.run == "researcher-1#2"] == [RUN_STARTED, RUN_COMPLETED]
         assert crew.ledger().totals(run="researcher-1#2").calls == 2
@@ -5402,7 +5435,7 @@ class TestAMessageSteeredInARunsLastStep:
     async def test_its_outcome_is_its_last_answers(self, make_crew, z_in_the_runs_last_step):
         """The answer that would have ended it was cut at the output limit; the
         answer it goes on to is whole: the run is not partial, and no cut is
-        warned of."""
+        warned of. The cut answer is in its result all the same."""
         crew = make_crew(
             parent_team(), subagents=FOLLOWING,
             coordinator=[calls(delegate("researcher", "Find X.", "c1")),
@@ -5417,7 +5450,8 @@ class TestAMessageSteeredInARunsLastStep:
         assert crew.requests("researcher") == 3
         assert envelope_read(crew.results_read("coordinator")["c2"]) == {
             "success": True, "agent": "researcher-1", "run": "researcher-1#2",
-            "status": RUN_COMPLETED, "partial": False, "result": "Z is 9.", "error": None,
+            "status": RUN_COMPLETED, "partial": False,
+            "result": "Y is\n\n[cut off at the output limit]\n\nZ is 9.", "error": None,
         }
         assert [e for e in events if e.type is EventType.ERROR] == []
 
@@ -5451,7 +5485,7 @@ class TestAMessageSteeredInARunsLastStep:
         assert crew.last_message("researcher", 3) == "Find W."
         ran = envelope_read(crew.results_read("coordinator")["c2"])
         assert (ran["run"], ran["status"], ran["result"]) == (
-            "researcher-1#2", RUN_COMPLETED, "W is 3."
+            "researcher-1#2", RUN_COMPLETED, "Y is 7.\n\nZ is 9.\n\nW is 3."
         )
 
     @pytest.mark.parametrize("limits, usage, partial, error", [
@@ -5493,6 +5527,188 @@ class TestAMessageSteeredInARunsLastStep:
         sent = crew.bodies("researcher")[2]
         assert sent.index("Go on.") < sent.index("Also Z.")
         assert sent.count("Also Z.") == 1
+
+
+    async def test_one_that_fails_as_it_goes_on_fails_with_the_answers_it_gave(
+        self, make_crew, z_in_the_runs_last_step, held_steps
+    ):
+        """It went on twice ("Find Z.", then the user's "Find W."), and its
+        third answer's request failed: the run fails, its text the two
+        answers it had given."""
+        crew = make_crew(
+            parent_team(), subagents=FOLLOWING,
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")),
+                         calls(message("researcher-1", "Find Y.", "c2"),
+                               message("researcher-1", "Find Z.", "c3")),
+                         says("Done.")],
+            researcher=[says("X is 42."), says("Y is 7."), says("Z is 9."),
+                        fails("overloaded")],
+        )
+
+        async def the_users_line() -> None:
+            crew.manager.steer_instance("researcher-1", "Find W.")
+
+        held_steps[("researcher-1#2", 2)] = ("after", the_users_line)
+
+        await crew.turn()
+
+        assert crew.requests("researcher") == 4
+        ran = envelope_read(crew.results_read("coordinator")["c2"])
+        assert (ran["run"], ran["status"], ran["result"]) == (
+            "researcher-1#2", RUN_FAILED, "Y is 7.\n\nZ is 9."
+        )
+
+    async def test_a_stop_during_its_step_more_ends_it_with_what_it_had(
+        self, make_crew, z_in_the_runs_last_step, held_steps
+    ):
+        """Its parent stops it during the model call it went on to: the run
+        ends cancelled with the answer it had given, and the message that
+        call took is in its transcript, once: the next run reads it there and
+        is not given it again."""
+        crew = make_crew(
+            parent_team(), subagents=FOLLOWING,
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")),
+                         calls(message("researcher-1", "Find Y.", "c2"),
+                               message("researcher-1", "Find Z.", "c3")),
+                         calls(message("researcher-1", "Go on.", "c4")),
+                         says("Done.")],
+            researcher=[says("X is 42."), says("Y is 7."), says("Went on.")],
+        )
+
+        async def stopped_by_its_parent() -> None:
+            assert crew.cancel("researcher-1#2", by="parent", error="stopped by its parent")
+            await asyncio.Event().wait()  # its model call, withdrawn with the run
+
+        held_steps[("researcher-1#2", 2)] = ("call", stopped_by_its_parent)
+
+        await asyncio.wait_for(crew.turn(), 20)
+
+        stopped = envelope_read(crew.results_read("coordinator")["c2"])
+        assert (stopped["run"], stopped["status"], stopped["cancelled_by"], stopped["result"]) == (
+            "researcher-1#2", RUN_CANCELLED, "parent", "Y is 7."
+        )
+        # researcher-1#3's first request: "Find Z." from the transcript, before its own message.
+        assert crew.requests("researcher") == 3
+        sent = crew.bodies("researcher")[2]
+        assert sent.count("Find Z.") == 1
+        assert sent.index("Find Z.") < sent.index("Go on.")
+        assert crew.last_message("researcher", 2) == "Go on."
+
+    async def test_a_background_run_that_goes_on_is_told_once_with_its_answers(
+        self, make_crew, held_steps
+    ):
+        """A background run steered during its only model call goes on; its
+        end is told once, after that step more, its result both answers."""
+        crew = make_crew(
+            background_team(),
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started it."),
+                         says("Back.")],
+            researcher=[says("X is 42."), says("Z is 9.")],
+        )
+        ended: list[tuple[str | None, int]] = []
+        crew.manager.on_background_end(
+            lambda conversation, ref: ended.append((ref.run, crew.requests("researcher")))
+        )
+
+        async def the_users_line() -> None:
+            assert crew.manager.steer_instance("researcher-1", "Find Z.")
+
+        held_steps[("researcher-1#1", 1)] = ("after", the_users_line)
+
+        await asyncio.wait_for(crew.turn(), 10)
+        await until(lambda: not crew.background())
+        await told(crew)
+
+        assert ended == [("researcher-1#1", 2)]
+        assert crew.last_message("researcher", 1) == "Find Z."
+        header, ask, *bodies = notice_lines(crew)
+        assert [json.loads(body)["result"] for body in bodies] == ["X is 42.\n\nZ is 9."]
+        (record,) = crew.records()
+        assert (record.status, record.result, record.told) == (
+            RUN_COMPLETED, "X is 42.\n\nZ is 9.", True
+        )
+
+    async def test_a_run_that_ends_waiting_on_a_call_does_not_go_on(
+        self, backend, make_crew, held_steps
+    ):
+        """ADK ends an invocation that waits on a long-running call (its
+        function returned nothing yet) without an answer: such a run ends as
+        it did, the message steered during that call left for its next run.
+        Deep Agents runs no long-running tool (a run's stream ends only with
+        an answer)."""
+        if backend != "adk":
+            pytest.skip("only an ADK invocation ends waiting on a call")
+        from google.adk.tools.long_running_tool import LongRunningFunctionTool
+
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(LongRunningFunctionTool(func=contract_later),))],
+            subagents=FOLLOWING,
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Started."),
+                         calls(message("researcher-1", "Go on.", "c2")), says("Done.")],
+            researcher=[calls(use("contract_later", "r1"), text="Started it."),
+                        says("Went on.")],
+        )
+
+        async def the_users_line() -> None:
+            assert crew.manager.steer_instance("researcher-1", "Also Z.")
+
+        held_steps[("researcher-1#1", 1)] = ("after", the_users_line)
+
+        await crew.turn()
+
+        assert crew.requests("researcher") == 1, "it went on past the call it waits on"
+        assert envelope_read(crew.results_read("coordinator")["c1"])["result"] == "Started it."
+
+        await crew.turn("Go on.")
+
+        sent = crew.bodies("researcher")[1]
+        assert sent.index("Go on.") < sent.index("Also Z.")
+        assert sent.count("Also Z.") == 1
+
+    async def test_a_trimmed_step_more_keeps_its_runs_own_message(
+        self, backend, make_crew, held_steps
+    ):
+        """ADK trims each request to its agent's budget and keeps a run's own
+        message (``keep_task``), its invocation's user content: the step a
+        run goes on to has none of its own, and keeps it all the same. Here
+        the follow-up "Find Y." read two long pages, and "Find Z." was
+        steered during its answer: the step more drops both pages, and keeps
+        the brief and "Find Y.". Deep Agents keeps no run's message but the
+        brief (``TestALongTranscriptKeepsItsBrief``), in any step."""
+        if backend != "adk":
+            pytest.skip("only ADK keeps a run's own message in a trimmed request")
+        crew = make_crew(
+            [agent("coordinator", sub_agents=("researcher",)),
+             agent("researcher", tools=(contract_read_page,), model=SMALL_MODEL)],
+            subagents=FOLLOWING, models=SMALL_ENTRY,
+            coordinator=[calls(delegate("researcher", "Find X.", "c1")), says("Asked."),
+                         calls(message("researcher-1", "Find Y.", "c2")), says("Done.")],
+            researcher=[calls(use("contract_read_page", "r1", n=1)), says("X is 42."),
+                        calls(use("contract_read_page", "r2", n=2)),
+                        calls(use("contract_read_page", "r3", n=3)),
+                        says("Y is 7."), says("Z is 9.")],
+        )
+        await crew.turn()
+
+        async def the_users_line() -> None:
+            assert crew.manager.steer_instance("researcher-1", "Find Z.")
+
+        held_steps[("researcher-1#2", 3)] = ("after", the_users_line)
+
+        events = await crew.turn("Find Y too.")
+
+        last = crew.bodies("researcher")[-1]
+        assert crew.requests("researcher") == 6
+        assert "Page 2:" not in last and "Page 3:" not in last
+        assert "researcher" in [e.metadata["agent"] for e in events
+                                if e.type is EventType.CONTEXT_TRIMMED]
+        assert last.count("# Task: Find X.") == 1
+        assert "Find Y." in last, "the step more lost its run's own message"
+        assert last.index("Find Y.") < last.index("Find Z.")
+        assert envelope_read(crew.results_read("coordinator")["c2"])["result"] == (
+            "Y is 7.\n\nZ is 9."
+        )
 
     async def test_one_that_comes_once_its_work_has_ended_starts_a_follow_up(
         self, make_crew, monkeypatch

@@ -15,6 +15,7 @@ import functools
 import pytest
 
 from agentic_cli.workflow.agents.control import (
+    ANSWERS_JOINED_BY,
     KEPT_TOOLS,
     LIMIT,
     PARENT_CAUSE,
@@ -23,6 +24,7 @@ from agentic_cli.workflow.agents.control import (
     TOKEN_LIMIT_CAUSE,
     RunControl,
     configured_tool_names,
+    joined_answers,
 )
 from agentic_cli.workflow.agents.envelope import TIME_LIMIT_ERROR, TOKEN_LIMIT_ERROR
 from agentic_cli.workflow.agents.policy import AgentLimits
@@ -616,6 +618,18 @@ class TestFinishOrGoOn:
 
         assert made.finish_or_go_on() is False
         assert made.unstored() == ["Also give Z."]
+
+
+class TestJoinedAnswers:
+    """A run that went on: its result is each answer it ended with, in order."""
+
+    def test_a_blank_line_between_them_and_none_empty(self):
+        assert ANSWERS_JOINED_BY == "\n\n"
+        assert joined_answers(["Y is 7.", "", "Z is 9."]) == "Y is 7.\n\nZ is 9."
+
+    def test_one_answer_is_itself(self):
+        assert joined_answers(["Y is 7."]) == "Y is 7."
+        assert joined_answers([]) == ""
 
 
 class TestStopping:

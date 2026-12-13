@@ -20,7 +20,8 @@ plugins, after ADK has built the request (the summary included):
   no new message, so no provider sees one more user message in a row. The
   session is untouched: the next request starts from the whole history again.
 - In a sub-agent run's request (``keep_task``: a sub-agent type's chain) the
-  run's task message, its invocation's user content, and its instance's
+  run's task message, its invocation's user content (``task_of``: the run's
+  own, ``RUN_TASK``, in a step it went on to with none), and its instance's
   brief (the event of its child session whose state delta set ``BRIEF_KEY``:
   ``brief_of``; a follow-up's message is not the brief) are never left out
   either: a message steered to the run after a tool result starts a turn,
@@ -54,6 +55,7 @@ of one sub-agent type share their runner, and this plugin, at once.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, NamedTuple
 
 from google.adk.plugins.base_plugin import BasePlugin
@@ -135,7 +137,7 @@ class FitGuardPlugin(BasePlugin):
         self._seen[id(actions)] = _Held(actions, callback_context.invocation_id, (
             list(llm_request.contents), config.model_copy() if config is not None else None
         ))
-        task = callback_context.user_content if self._keep_task else None
+        task = task_of(callback_context) if self._keep_task else None
         brief = brief_of(callback_context.session.events) if self._keep_task else None
         self._fit(llm_request, agent, budget, kind, task, brief)
         llm_request.contents = fold_summary(llm_request.contents)
@@ -381,6 +383,22 @@ def _brief_at(contents: list[types.Content], brief: types.Content | None) -> int
     first user content with its parts; None for none."""
     found = _user_contents_like(contents, brief)
     return found[0] if found else None
+
+
+#: The task message of the sub-agent run in progress, as its first invocation
+#: was given it: set in the run's own task (``GoogleADKWorkflowManager._run_agent``)
+#: for the invocations of the run that have no user content of their own, the
+#: steps it goes on to with a message steered to it (``RunControl.finish_or_go_on``).
+RUN_TASK: ContextVar[types.Content | None] = ContextVar(
+    "agentic_cli_run_task", default=None
+)
+
+
+def task_of(callback_context: "CallbackContext") -> types.Content | None:
+    """The task message a sub-agent run's request keeps (``keep_task``): its
+    invocation's user content, else the run's own (``RUN_TASK``), for a step
+    it went on to with no message of its own."""
+    return callback_context.user_content or RUN_TASK.get()
 
 
 def brief_of(events: Sequence["Event"]) -> types.Content | None:

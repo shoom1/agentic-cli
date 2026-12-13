@@ -1741,7 +1741,9 @@ class BaseWorkflowManager(ABC):
         shared state ``run.state`` (the outside-content mark: its
         plan and tasks start empty for an instance's first run; a follow-up
         continues its own), reports the run's events to the turn's
-        live events as they are made, and returns its last answer, its
+        live events as they are made, and returns its last answer (each
+        answer it ended with, in order, for a run that went on:
+        ``joined_answers``), its last answer's
         outcome, the shared state it changed and its own last plan and tasks
         (``RunAnswer.plan``, ``RunAnswer.tasks``). A failed model call is
         answered (``RunAnswer.error``: the provider's reason,
@@ -1756,7 +1758,8 @@ class BaseWorkflowManager(ABC):
         ends with an answer it asks ``run.control.finish_or_go_on()``: while
         a message steered to the run during its last model call waits, the
         run goes on, on its transcript with no input of its own, and its
-        next model call takes the message; else, and after a failure or the
+        next model call takes the message (a stream that ended without an
+        answer, waiting on a call, does not ask); else, and after a failure or the
         run's own cancel (``run.control.finish()``), its work has ended,
         before anything it awaits to read what the run did, so a cancel of
         the run alone then loses nothing. ``run.control`` keeps its limits

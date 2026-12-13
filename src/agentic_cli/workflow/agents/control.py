@@ -34,13 +34,16 @@ the run's own task, and hands it to the backend's hook as
 - ``steer(message)`` gives the run a message, which its next model call
   (``take_steering``) adds after its last message, as a user's. One that
   comes during the model call that ends the run's work has no call after
-  it: as the run's stream ends, its hook asks ``finish_or_go_on``, and the
-  run goes on for a message that waits untaken, its next model call taking
-  it, while it may make one (not cancelled, at its step limit or over its
-  token budget); else its work ends there (``finish``), in the same step.
-  A message stays unstored until its backend says the run's transcript
-  holds it (``stored``); ``Delegations`` gives the unstored ones
-  (``unstored``) to the instance's next run, so a message is never lost.
+  it: as the run's stream ends with an answer, its hook asks
+  ``finish_or_go_on``, and the run goes on for a message that waits
+  untaken, its next model call taking it, while it may make one (not
+  cancelled, at its step limit or over its token budget; a run that failed
+  does not ask); else its work ends there (``finish``), in the same step.
+  The result of a run that went on is each answer it ended with, in order
+  (``joined_answers``). A message stays unstored until its backend says the
+  run's transcript holds it (``stored``); ``Delegations`` gives the
+  unstored ones (``unstored``) to the instance's next run, so a message is
+  never lost.
 - ``tools`` narrows the run: the backend offers the model only those (and
   ``KEPT_TOOLS``), and answers a call of any other as one of a tool the
   agent does not have; ``keeps(tool)`` says whether the run may use it.
@@ -81,6 +84,22 @@ KEPT_TOOLS = frozenset({
     "save_plan", "get_plan", "save_tasks", "get_tasks",
     "task", "message_agent", "stop_agent", "check_agents",
 })
+
+
+#: What joins the answers of a run that went on (``finish_or_go_on``) in its
+#: result: a blank line.
+ANSWERS_JOINED_BY = "\n\n"
+
+
+def joined_answers(answers: Iterable[str]) -> str:
+    """A run's result text: each answer it ended with, in order, ``ANSWERS_JOINED_BY``
+    between them, an empty one left out.
+
+    A run that never went on ended with one answer, which is its result as
+    it is. One that went on (a message steered during the model call that
+    ended its work) ended with one more each time; none of them is lost.
+    """
+    return ANSWERS_JOINED_BY.join(answer for answer in answers if answer)
 
 
 def configured_tool_names(tools: Iterable[Any]) -> frozenset[str]:

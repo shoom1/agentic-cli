@@ -65,11 +65,12 @@ instance and its descendants closed, a running one's at its run's end) and
 ``check`` (a caller's sub-agents), and the user's lines reach a running run
 through ``steer``. A message steered during the model call that ends a
 run's work reaches that run: the run goes on with it while it may make
-another model call (``RunControl.finish_or_go_on``). A message steered to a
-run that its transcript does not hold when the run ends
-(``RunControl.unstored``: a run that was stopped, or at its step limit or
-over its token budget) is kept for the instance's next run, which starts
-with it steered: a message is never lost.
+another model call (``RunControl.finish_or_go_on``), its result each answer
+it ended with, in order (``joined_answers``). A message steered to a run
+that its transcript does not hold when the run ends
+(``RunControl.unstored``: a run that was stopped or failed, or at its step
+limit or over its token budget) is kept for the instance's next run, which
+starts with it steered: a message is never lost.
 
 Every run of an instance has the tools and the model its first run's
 delegation gave it (``AgentRun.tools``, ``AgentRun.model``, kept in its

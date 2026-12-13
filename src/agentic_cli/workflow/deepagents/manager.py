@@ -67,7 +67,7 @@ from agentic_cli.workflow.config import (
     validate_agent_graph,
 )
 from agentic_cli.workflow import live_events
-from agentic_cli.workflow.agents.control import KEPT_TOOLS
+from agentic_cli.workflow.agents.control import KEPT_TOOLS, joined_answers
 from agentic_cli.workflow.agents.delegate import AgentRun, RunAnswer, RunFailed, failure_reason
 from agentic_cli.workflow.agents.runs import own_plan_and_tasks
 from agentic_cli.workflow.context import (
@@ -945,7 +945,8 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
         model call waits untaken (``RunControl.finish_or_go_on``) is followed
         by another on its thread, its input no message: its next model call
         takes the message (``RunControlMiddleware.abefore_model``), and so on
-        until none waits; its answer and state are read from the last.
+        until none waits; its text is each answer it ended with, in order
+        (``joined_answers``), its outcome and state read from the last.
 
         The run is on its instance's own thread of the manager's checkpointer
         (``instance_run_config``): a first run starts it with the task
@@ -1047,6 +1048,16 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
         )
         final: dict[str, Any] = {}
         start: dict[str, Any] | None = None
+        # The answers it ended with before each step it went on to, and its
+        # thread's last message then: the next step's own answers follow it.
+        given: list[str] = []
+        after: str | None = None
+
+        def text() -> str:
+            """Each answer it ended with, the last text it wrote last."""
+            last = _last_text(_answers_after(final, task.id, after))
+            return joined_answers([*given, last])
+
         detached = var_child_runnable_config.set(None)
         try:
             streamed: dict[str, Any] = inputs
@@ -1071,6 +1082,8 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
                 # takes the message (RunControlMiddleware.abefore_model).
                 if not run.control.finish_or_go_on():
                     break
+                given.append(_last_text(_answers_after(final, task.id, after)))
+                after = _last_id(final)
                 streamed = {"messages": []}
         except asyncio.CancelledError:
             # Its instance's next run answers the calls this one left open
@@ -1085,7 +1098,7 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
                 raise
         except Exception as error:  # noqa: BLE001 - the run fails; its parent reads why
             # The run fails with the text it wrote before it.
-            wrote = _last_text(_answers_in(final, task.id))
+            wrote = text()
             if is_context_overflow(error):
                 model = models.get(run.ref.agent)
                 raise RunFailed(
@@ -1111,7 +1124,7 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
         answers = _answers_in(final, task.id)
         plan, tasks = own_plan_and_tasks(final)
         return RunAnswer(
-            text=_last_text(answers),
+            text=text(),
             outcome=answer_outcome(answers[-1]) if answers else None,
             state=_changed(final, start if start is not None else inputs),
             plan=plan,
@@ -1325,6 +1338,27 @@ def _answers_in(values: dict[str, Any], task_id: str | None) -> list[AIMessage]:
     """A run's own answers in its graph's ``values``: the AI messages after its task message."""
     own = _own_messages(values.get("messages") or [], task_id)
     return [message for message in own if isinstance(message, AIMessage)]
+
+
+def _answers_after(
+    values: dict[str, Any], task_id: str | None, after: str | None
+) -> list[AIMessage]:
+    """A run's own answers in its graph's ``values`` after the message ``after`` (by
+    id): those of the step it went on to. All of them for None, or when that
+    message is no longer there."""
+    own = _own_messages(values.get("messages") or [], task_id)
+    if after is not None:
+        ids = [getattr(message, "id", None) for message in own]
+        index = ids.index(after) if after in ids else None
+        if index is not None:
+            own = own[index + 1:]
+    return [message for message in own if isinstance(message, AIMessage)]
+
+
+def _last_id(values: dict[str, Any]) -> str | None:
+    """The id of the last message in a graph's ``values``, None for none."""
+    messages = values.get("messages") or []
+    return getattr(messages[-1], "id", None) if messages else None
 
 
 def _last_text(answers: list[AIMessage]) -> str:
