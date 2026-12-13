@@ -1553,7 +1553,8 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   whose first run worked in the background runs it there, and its start
   result comes back) and a running one gets before its next step (a run
   whose work had ended when it came, during the model call that gave its
-  answer, goes on with it, one step more, as the same run), or, with
+  answer, goes on with it, one step more, as the same run, its result then
+  each answer it gave, in order, a blank line between), or, with
   `interrupt`, its run is stopped and a new one starts with the message;
   `stop_agent(agent, close=false)` stops its running run, leaving it idle,
   `close` also closing it and its own sub-agents (a closed one cannot be
@@ -1563,11 +1564,11 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   user's to continue. A run that did not complete fully (partial, failed,
   cancelled) names the tasks it left open in its envelope (`open_tasks`),
   so its parent can continue it; a message a run could take no step for (it
-  was stopped, or the message came during its last allowed model call or
-  once it was over its token budget) reaches its instance's next run, and
-  one sent once the run's work has ended starts that next run. The main
-  agent's requests then also list its open sub-agents, after the memory
-  index: `<agents>`, one line
+  was stopped or failed, or the message came during its last allowed model
+  call or once it was over its token budget) reaches its instance's next
+  run, and one sent once the run's work has ended starts that next run. The
+  main agent's requests then also list its open sub-agents, after the
+  memory index: `<agents>`, one line
   each, newest first (`- researcher-2 (researcher, idle): Find X. — X is 42.`),
   `</agents>`, at most 2,000 characters. The list is taken once and kept, as
   the memory index is, so the prompt stays cached: it is taken again when the
