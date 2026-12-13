@@ -92,11 +92,15 @@ class TestTheSegment:
 
 class TestTheResumeCue:
     """``↻N``: the finished jobs that wait and the background runs ended untold,
-    one count; ``/jobs resume`` is named only for a job nothing tells on its own."""
+    one count; ``/jobs resume`` is named only for the jobs nothing tells on
+    their own, with their count when background runs wait too (it tells none
+    of them: they are told on their own)."""
 
     @pytest.mark.parametrize("waiting, untold, auto, cue", [
         (0, 2, False, "↻2 to resume"),
-        (1, 1, False, "↻2: /jobs resume"),
+        (1, 0, False, "↻1: /jobs resume"),
+        (1, 1, False, "↻2 to resume (1: /jobs resume)"),
+        (2, 1, False, "↻3 to resume (2: /jobs resume)"),
         (1, 1, True, "↻2 to resume"),
     ])
     def test_the_count_and_its_hint(self, waiting, untold, auto, cue):

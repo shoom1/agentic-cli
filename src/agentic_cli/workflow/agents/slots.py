@@ -210,7 +210,8 @@ class SlotPool:
         both backends). It is the asking task that is looked at: a question
         a tool runs in a task of its own (``ensure_future``, a task group's
         child) whose timeout cancels it is taken for a stop, and the run
-        works on without its slot until it ends or asks again.
+        works on without its slot, still saying ``input_required`` (no
+        ``on_resume``), until it ends or asks again.
 
         Raises:
             ValueError: ``slot`` is another pool's.

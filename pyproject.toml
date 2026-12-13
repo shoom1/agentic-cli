@@ -51,7 +51,8 @@ dependencies = [
     # SQLAlchemy's async engine, with an async SQLite driver and greenlet.
     # ADK 2 moved SQLAlchemy to its `db` extra, which also brings Spanner,
     # gRPC and Alembic that nothing here uses, so it is declared directly.
-    "sqlalchemy[asyncio]>=2,<3",
+    # 2.1.10: 2.1.0-2.1.9 and 2.0 < 2.0.59 keep a cancelled read's cursor open.
+    "sqlalchemy[asyncio]>=2.1.10,<3",
     "aiosqlite>=0.20.0",
     "greenlet>=3.0.0",
 ]

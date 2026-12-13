@@ -1055,6 +1055,12 @@ class BaseCLIApp:
         if not user_input:
             return
 
+        # While it is handled the app is not idle (``_handling_input``),
+        # though a command holds no turn lock (``/settings``' dialog, the
+        # ``/resume`` picker): no notice or background dialog comes under it.
+        task = asyncio.current_task()
+        if task is not None:
+            self._handling_input.add(task)
         # Route to appropriate handler
         try:
             if user_input.startswith("/"):
@@ -1066,9 +1072,20 @@ class BaseCLIApp:
             else:
                 await self._handle_message(user_input)
         finally:
-            # A view opened or left, a conversation opened, a line sent: a
-            # background request that waits for the user may be asked now.
+            self._handling_input.discard(task)
+            # A view opened or left, a conversation opened, a line sent or a
+            # command ended: the background sub-agents that ended meanwhile
+            # are told, and a request that waits for the user may be asked.
+            self._background_notices.due()
             self._background_input.wake()
+
+    @property
+    def _handling_input(self) -> set[asyncio.Task[Any]]:
+        """The tasks handling a line or a command now (``process_input``):
+        the app is not idle for its background sub-agents meanwhile
+        (``BackgroundNotices.idle``, ``BackgroundInput``). Made on first use
+        (an app built with ``__new__`` too)."""
+        return self.__dict__.setdefault("_handling_input_made", set())
 
     async def _handle_command(self, user_input: str) -> None:
         """Handle slash command execution.
@@ -1851,7 +1868,8 @@ class BaseCLIApp:
         ``delete_session`` deletes it; on another, that backend's reader
         does. Nothing is held here: hold it first (``conversation_held``),
         so no other process has it open (``/sessions --delete`` does). The
-        running workflow's background runs of it are interrupted first.
+        running workflow's ``delete_session`` interrupts its background runs
+        first.
 
         Args:
             session_id: The conversation.
@@ -1865,14 +1883,7 @@ class BaseCLIApp:
                 is not installed, or no reader reads them).
             Exception: What the backend's delete raises.
         """
-        controller = self._workflow_controller
-        backend = backend or controller.backend
-        # A background run of it still writes its records and transcripts:
-        # they are interrupted first, so nothing is written into what is deleted.
-        stop = getattr(controller.workflow if controller.is_ready else None,
-                       "interrupt_background", None)
-        if stop is not None and backend == controller.backend:
-            await stop(session_id=session_id)
+        backend = backend or self._workflow_controller.backend
         async with self._stored(only=backend) as stored:
             return await stored.delete(session_id, backend)
 
@@ -2438,6 +2449,29 @@ class BaseCLIApp:
             each_tick=self._background_input.wake,
         )
 
+    def _bind_ctrl_c(self, session: ThinkingPromptSession) -> None:
+        """Give ``session`` the app's own Ctrl+C bindings, for what runs
+        outside the input handler (``run()``, before the prompt shows).
+
+        prompt_toolkit runs the last binding added whose filter holds; any
+        other time Ctrl+C is thinking-prompt's.
+        """
+        # Ctrl+C stops the run in a sub-agent's view, which works outside
+        # the input handler. A session that takes no binding leaves Ctrl+C
+        # to thinking-prompt's own handling in a view: it ends the boxes
+        # and the run goes on, until /exit interrupts it or it ends.
+        if not bind_ctrl_c(session, lambda: self._agent_view):
+            logger.info("agent_view_ctrl_c_not_bound")
+        # Ctrl+C stops a background sub-agents' notice told while the app
+        # waits at the prompt, which runs outside the input handler too.
+        if not self._background_notices.bind_ctrl_c(session):
+            logger.info("background_notice_ctrl_c_not_bound")
+        # Ctrl+C on a background run's dialog stops that run, as /agent stop
+        # does: added last, it wins over the two above (and the view's) while
+        # such a dialog is on screen.
+        if not self._background_input.bind_ctrl_c(session):
+            logger.info("background_dialog_ctrl_c_not_bound")
+
     async def run(self) -> None:
         """Run the main application loop.
 
@@ -2483,16 +2517,7 @@ class BaseCLIApp:
                     return
                 await self.process_input(text)
 
-            # Ctrl+C stops the run in a sub-agent's view, which works outside
-            # the input handler. A session that takes no binding leaves Ctrl+C
-            # to thinking-prompt's own handling in a view: it ends the boxes
-            # and the run goes on, until /exit interrupts it or it ends.
-            if not bind_ctrl_c(self.session, lambda: self._agent_view):
-                logger.info("agent_view_ctrl_c_not_bound")
-            # Ctrl+C stops a background sub-agents' notice told while the app
-            # waits at the prompt, which runs outside the input handler too.
-            if not self._background_notices.bind_ctrl_c(self.session):
-                logger.info("background_notice_ctrl_c_not_bound")
+            self._bind_ctrl_c(self.session)
 
             # Keep long-running jobs visible in the status bar while the
             # session runs, independent of the agent loop.

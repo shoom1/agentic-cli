@@ -903,9 +903,10 @@ class BaseWorkflowManager(ABC):
         """End the conversation's background runs ``interrupted`` (provisional).
 
         What a release does for every conversation's, here for one: the CLI's
-        ``/new`` on the memory store, which keeps no conversation it leaves.
-        Their records are written before it returns. Waits up to ``wait``
-        seconds for the runs to end.
+        ``/new`` on the memory store, which keeps no conversation it leaves,
+        and ``delete_session``, before anything is deleted. Their records are
+        written before it returns. Waits up to ``wait`` seconds for the runs
+        to end.
 
         Returns:
             The runs it interrupted, in the order they started; none when no
@@ -1143,7 +1144,10 @@ class BaseWorkflowManager(ABC):
     async def _deleting(self, conversation: SessionRef) -> AsyncGenerator[None, None]:
         """The block deletes ``conversation`` from the store; this manager then forgets it.
 
-        Before the block, nothing more of its records is written (a write
+        Before the block, its background runs end ``interrupted``
+        (``interrupt_background``, waiting up to ``BACKGROUND_RELEASE_WAIT``),
+        so none writes its transcript or its records into what is deleted, or
+        fails on it; then nothing more of its records is written (a write
         under way is waited for, so none lands after the delete, and a change
         made during it, by a run still going, writes nothing: the
         conversation is unmarked until the block ends; a block that raises
@@ -1156,6 +1160,11 @@ class BaseWorkflowManager(ABC):
         numbering (``Delegations``), so
         a conversation of the same id starts as a new one.
         """
+        await self.interrupt_background(
+            session_id=conversation.session_id,
+            user_id=conversation.user_id,
+            wait=BACKGROUND_RELEASE_WAIT,
+        )
         writer = self.__dict__.get("_records_writer")
         was_loaded = conversation in self._agents_loaded
         self._agents_loaded.discard(conversation)
@@ -1642,8 +1651,10 @@ class BaseWorkflowManager(ABC):
         envelope (as the cap left it when the run ended; a run that ended in
         an earlier process, from its record), and the runs the app closed
         under named in one sentence. The runs are marked told as the turn
-        starts, before the root runs, so none is told twice, a restart
-        included; a run that ends during the turn is the next notice.
+        starts, and their records written so, before the root runs (which
+        may keep the notice), so none is told twice, a restart included (a
+        crash in between loses the notice instead); a run that ends during
+        the turn is the next notice.
         Nothing to tell: no turn, no events.
 
         Yields:
@@ -1663,6 +1674,9 @@ class BaseWorkflowManager(ABC):
                 return
             text = self._background_notice(ref, untold)
             self.agent_runs.mark_told(ref, [record.ref.run or "" for record in untold])
+            # Stored told before the root runs, which may keep the notice: a
+            # crash in between loses the notice rather than tells it twice.
+            await self._agent_records_written(ref)
             async with self._delivering(text, ref) as events:
                 async for event in events:
                     yield event
@@ -2394,17 +2408,19 @@ class BaseWorkflowManager(ABC):
 
         Only a root that can continue them does (it has ``message_agent``: it
         can have sub-agents, its own or types started at run time, and the
-        policy's ``follow_ups`` or a run it starts may work in the background);
-        without the tool it could do nothing with an open instance.
+        policy's ``follow_ups``; or a run it starts, a skill's too, may work in
+        the background); without the tool it could do nothing with an open
+        instance.
         """
         config = next((c for c in self._agent_configs if c.name == root), None)
-        return (
-            config is not None
-            and (
+        return config is not None and (
+            (
                 self.subagent_policy.follow_ups
-                or self._delegations.background_possible(root)
+                and can_have_children(
+                    config, self._agent_configs, self.subagent_policy, root=True
+                )
             )
-            and can_have_children(config, self._agent_configs, self.subagent_policy, root=True)
+            or self._delegations.background_possible(root)
         )
 
     def _roster_now(self) -> str:

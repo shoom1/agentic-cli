@@ -1549,14 +1549,15 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   time) gets three more tools beside `task` (with the
   policy's defaults, `task` alone): `message_agent(agent, message,
   interrupt=false)` sends one of its sub-agents a message, which an idle
-  one runs as a follow-up (the envelope comes back as `task`'s does) and a
-  running one gets before its next step, or, with `interrupt`, its run is
-  stopped and a new one starts with the message; `stop_agent(agent,
-  close=false)` stops its running run, leaving it idle, `close` also
-  closing it and its own sub-agents (a closed one cannot be messaged; its
-  work stays readable to the user); `check_agents(agent?)` lists its
-  sub-agents, newest first, with each one's status, last run, the first
-  lines of its result and its tokens. A sub-agent the user stopped is the
+  one runs as a follow-up (the envelope comes back as `task`'s does; one
+  whose first run worked in the background runs it there, and its start
+  result comes back) and a running one gets before its next step, or, with
+  `interrupt`, its run is stopped and a new one starts with the message;
+  `stop_agent(agent, close=false)` stops its running run, leaving it idle,
+  `close` also closing it and its own sub-agents (a closed one cannot be
+  messaged; its work stays readable to the user); `check_agents(agent?)`
+  lists its sub-agents, newest first, with each one's status, last run, the
+  first lines of its result and its tokens. A sub-agent the user stopped is the
   user's to continue. A run that did not complete fully (partial, failed,
   cancelled) names the tasks it left open in its envelope (`open_tasks`),
   so its parent can continue it; a message sent to a run that ended before
@@ -1582,35 +1583,41 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   `queued` at once, with a note, and starts by itself. `task`'s description
   notes each type that runs in the background for the main agent and states
   the limit. A main agent that can start one has `message_agent`,
-  `stop_agent` and `check_agents` and its roster without `follow_ups`: a
+  `stop_agent` and `check_agents` and its roster without `follow_ups` (and
+  without `task`, when its skills alone start such a run): a
   message to an idle background instance starts its next run in the
   background too, and a skill whose type runs there answers `load_skill`
   with the start result. A background run's question or permission prompt
   waits (the run `input_required`, the status bar saying `agents: 1 needs
   you`) until you can be asked: at once when the conversation is open, no
-  turn runs and the input line is empty, else when the turn ends or the line
-  is sent; in that sub-agent's view, at once. The dialog is titled for it
+  turn or command runs and the input line is empty, else when the turn or
+  the command ends or the line is sent; in that sub-agent's view, at once.
+  The dialog is titled for it
   (`researcher-2 · Permission`, `researcher-2 asks`), and Esc denies that one
-  call (a question gets an empty answer) and the run goes on. A program
+  call (a question gets an empty answer) and the run goes on; Ctrl+C on it
+  stops that run, as `/agent stop <id>` does, and the app stays. A program
   answers them with the manager's `set_background_input(ask, ready=...)`
   (provisional; without one a question fails and a prompt is denied).
   `/agent <id>` of a working background sub-agent shows its run in the view
-  as it goes: Ctrl+C stops showing it, not the run, `/back` leaves at once,
-  and `/agent stop <id>` stops the run. `/new` and `/resume` leave background
-  runs working and the conversation held, so no other process opens it,
-  until the last ends; on the memory store, which keeps one conversation,
-  `/new` stops them ("Stopped 1 background sub-agent of the conversation you
-  left: the memory store keeps one conversation."). A release (a model
-  switch, a backend switch, closing the app, with a question waiting too)
-  ends it `interrupted`, waiting up to 5 seconds, and it can be continued.
-  Its end reaches the main agent in a
-  notice: as soon as the conversation is open and idle (no turn running, no
-  sub-agent's view open, the input line empty), also while the app waits at
-  the prompt, else when the turn ends, the CLI runs one notice turn for every
-  background run that ended since the last ("[Automatic sub-agent
-  notification — not written by the user]", the ask, each run's result
-  envelope as JSON), whatever `job_auto_resume` says; each run is told once,
-  across a restart too, and one the app closed under is named instead
+  as it goes: Ctrl+C stops showing it, not the run (but on its question or
+  prompt, Ctrl+C stops the run), `/back` leaves at once, and `/agent stop
+  <id>` stops the run. `/new` and `/resume` leave background runs working and
+  the conversation held, so no other process opens it, until the last ends (a
+  question of one waits until you open it again, and the CLI says so, once
+  each time: "researcher-2 of conversation <id> needs you: /resume <id> to
+  answer it."); on the memory store, which keeps one conversation, `/new`
+  stops them ("Stopped 1 background sub-agent of the conversation you left:
+  the memory store keeps one conversation."). A release (a model switch, a
+  backend switch, closing the app, with a question waiting too) ends it
+  `interrupted`, waiting up to 5 seconds, and it can be continued. Its end
+  reaches the main agent in a notice: as soon as the conversation is open and
+  idle (no turn or command running, no sub-agent's view open, the input line
+  empty), also while the app waits at the prompt, else when the turn or the
+  command ends, the CLI runs one notice turn for every background run that
+  ended since the last ("[Automatic sub-agent notification — not written by
+  the user]", the ask, each run's result envelope as JSON), whatever
+  `job_auto_resume` says; each run is told once, across a restart too, and
+  one the app closed under is named instead
   ("These sub-agents were interrupted when the app closed: …"). In a view
   they wait for `/back`, counted in the status bar's `↻N`; while they work
   the status bar says `agents: 2 working · 1 queued` (`agents: 1 needs you`
@@ -1689,7 +1696,8 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   back as it goes on, ahead of the runs that have not started, and say
   `running` again, unless it runs the question in a task of its own that
   the timeout cancels, which is taken for a stop: the run then works on
-  without its slot until it ends or asks again); an agent's own
+  without its slot, still saying `input_required`, until it ends or asks
+  again); an agent's own
   `limits=AgentLimits(...)` lies over the policy's, field by field. A run's
   last allowed model call is told to answer with what it has, and the run
   completes `partial` (`step limit reached`); past its time, or past its
@@ -1855,7 +1863,8 @@ uninitialized, takes what the backend holds, closes the services, then closes
 the rest in one task of its own, in a fixed order, awaited under a shield:
 Ctrl+C during a model switch stops only the wait, and nothing is left open.
 The release (and the hand-over of services to another backend's manager) first
-ends the sub-agent runs working in the background `interrupted`. A
+ends the sub-agent runs working in the background `interrupted`, and
+`delete_session` its conversation's, before it deletes anything. A
 model switch (`reinitialize(preserve_sessions=True)`) keeps the conversation's
 session store and services, also when it fails. A backend of your own
 implements `backend_type`, `_get_state_tools`, `_do_initialize` (its build)

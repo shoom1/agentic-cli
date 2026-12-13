@@ -45,6 +45,8 @@ STOPPED_TWO = (
     "Stopped 2 background sub-agents of the conversation you left: "
     "the memory store keeps one conversation."
 )
+#: What the app says once of a run of the conversation it left that waits on the user.
+NEEDS_YOU = f"researcher-1 of conversation {SESSION} needs you: /resume {SESSION} to answer it."
 
 
 def held_elsewhere(app, session_id: str) -> int | None:
@@ -115,6 +117,101 @@ class TestNewOnADurableStore:
 
         assert shown == [False]
         assert (project / "x.txt").read_text() == "42"
+
+    async def test_its_run_says_once_where_to_answer_it(self, make_crew, project):
+        """Two requests of one run (two calls of one answer) wait: one line,
+        and both are asked after ``/resume <id>``."""
+        crew, app = await started_and_held(
+            make_crew, store="sqlite",
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(use("write_file", "r2", path="x.txt", content="42"),
+                              use("write_file", "r3", path="y.txt", content="7")),
+                        says("Done.")],
+        )
+        shown = shown_while(app)
+        app._hold(SESSION)
+
+        async with app._background_input.running():
+            await app.start_new_session(crew.backend)
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 2)
+            app._background_input.wake()  # a tick
+            await app.process_input("/help")  # a command the app took
+            assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+            assert shown == []
+
+            await app.process_input(f"/resume {SESSION}")
+            await until(lambda: not crew.background())
+
+        assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+        assert shown == [False, False]
+        assert ((project / "x.txt").read_text(), (project / "y.txt").read_text()) == ("42", "7")
+
+    async def test_a_request_that_waited_when_its_conversation_was_left_says_it(
+        self, make_crew, project
+    ):
+        crew, app = await started_and_held(make_crew, store="sqlite")
+        shown = shown_while(app)
+        app._hold(SESSION)
+        app.session.default_buffer.text = "half a line"
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 1)  # the line holds it
+            assert NEEDS_YOU not in said(app.session, "add_message")
+
+            app.session.default_buffer.text = ""
+            await app.process_input(f"/new {crew.backend}")
+            assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+
+            await app.process_input(f"/resume {SESSION}")
+            await until(lambda: not crew.background())
+
+        assert said(app.session, "add_message").count(NEEDS_YOU) == 1
+        assert shown == [False]
+
+    async def test_a_run_that_asks_again_after_it_was_answered_says_it_again(
+        self, make_crew, project
+    ):
+        """Answered after ``/resume``, left again, then asking again: a line
+        for each waiting request, once each."""
+        crew, app = await started_and_held(
+            make_crew, store="sqlite",
+            researcher=[calls(use("contract_hold", "r1")),
+                        calls(use("write_file", "r2", path="x.txt", content="42")),
+                        calls(use("contract_hold", "r3")),
+                        calls(use("write_file", "r4", path="y.txt", content="7")),
+                        says("Done.")],
+        )
+        shown = shown_while(app)
+        app._hold(SESSION)
+
+        def lines() -> int:
+            return said(app.session, "add_message").count(NEEDS_YOU)
+
+        async with app._background_input.running():
+            await app.start_new_session(crew.backend)
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 1)  # x.txt
+            assert lines() == 1
+            HELD["go"].clear()  # the second hold waits again
+            HELD["started"].clear()
+
+            await app.process_input(f"/resume {SESSION}")  # x.txt asked and answered
+            await asyncio.wait_for(HELD["started"].wait(), 10)
+            await app.process_input(f"/new {crew.backend}")
+            HELD["go"].set()
+            await until(lambda: app._background_input.waiting == 1)  # y.txt
+            app._background_input.wake()  # a tick
+            await app.process_input("/help")  # a command the app took
+            assert lines() == 2
+
+            await app.process_input(f"/resume {SESSION}")
+            await until(lambda: not crew.background())
+
+        assert lines() == 2
+        assert shown == [False, False]
+        assert ((project / "x.txt").read_text(), (project / "y.txt").read_text()) == ("42", "7")
 
 
 class TestNewOnTheMemoryStore:
@@ -240,18 +337,20 @@ class TestDeletingAKeptConversation:
         app._hold(SESSION)
         await app.start_new_session(crew.backend)
         assert held_elsewhere(app, SESSION) == os.getpid()  # kept, its run working
-        at_delete: list[str] = []
-        delete = crew.manager.delete_session
+        stopped: list[list[str]] = []
+        interrupt = crew.manager.interrupt_background
 
-        async def delete_session(session_id, *args, **kwargs):
-            at_delete.extend(r.status for r in crew.records())
-            return await delete(session_id, *args, **kwargs)
+        async def interrupt_background(**kwargs):
+            interrupted = await interrupt(**kwargs)
+            stopped.append([r.status for r in crew.records()])
+            return interrupted
 
-        crew.manager.delete_session = delete_session
+        crew.manager.interrupt_background = interrupt_background
 
         await app.process_input(f"/sessions --delete={SESSION}")
 
-        assert at_delete == [RUN_INTERRUPTED]  # stopped before it was deleted
+        # Stopped once, by the manager's delete, before it deleted anything.
+        assert stopped == [[RUN_INTERRUPTED]]
         assert not crew.background()
         assert said(app.session, "add_success") == [f"Session '{SESSION}' deleted."]
         assert held_elsewhere(app, SESSION) is None  # not kept again after the delete
