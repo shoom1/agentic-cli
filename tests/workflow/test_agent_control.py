@@ -596,6 +596,16 @@ class TestFinishOrGoOn:
             await task
         assert seen == {"goes on": False}
 
+    def test_a_run_whose_work_has_ended_never_goes_on(self):
+        """A hook that finished the run (``finish``) before it asks: the run is
+        stopping (no steer, no cancel reaches it), so it must not work on."""
+        made = control()
+        made.finish()
+        made.steer("Also give Z.")
+
+        assert made.finish_or_go_on() is False
+        assert made.unstored() == ["Also give Z."]
+
     def test_a_step_that_made_no_model_call_does_not_go_on_again(self):
         """The backend went on and its stream ended without a model call (none
         took the message): its work ends rather than going on for ever."""

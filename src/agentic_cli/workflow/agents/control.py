@@ -217,12 +217,13 @@ class RunControl:
 
         The run goes on when a message steered to it waits untaken (it came
         during the model call that ended its work: no model call came after
-        it to take it) and the run may make another model call: it is not
-        cancelled (its parent, the user, a limit; nor is its task going
-        through a cancel, its turn's), its last allowed call has not been
-        made (its step limit, ``final_call``), it is not over its token
-        budget, and a model call came since it last went on (one that made
-        none would go on for ever). Then the backend runs the run on, on
+        it to take it) and the run may make another model call: its work has
+        not ended already (``finish``), it is not cancelled (its parent, the
+        user, a limit; nor is its task going through a cancel, its turn's),
+        its last allowed call has not been made (its step limit,
+        ``final_call``), it is not over its token budget, and a model call
+        came since it last went on (one that made none would go on for
+        ever). Then the backend runs the run on, on
         its transcript, and its next model call takes the messages
         (``take_steering``), as a steer between tool calls is taken; it asks
         again as that stream ends. Otherwise the run's work has ended
@@ -236,6 +237,7 @@ class RunControl:
         """
         if (
             self._steering
+            and not self._finished
             and self.cancelled is None
             and not (self._task is not None and self._task.cancelling())
             and not self._final
