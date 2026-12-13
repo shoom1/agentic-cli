@@ -173,25 +173,51 @@ class AgentCommand(Command):
             app.session.add_warning(SUBCOMMAND_USAGE.format(subcommand=word))
             return
         wanted = parts[1]
+        if word == "stop":
+            await stop_agent(app, wanted, conversation)
+            return
         if not await _load(app, workflow, conversation):
             return  # records that could not be read: nothing is tried on them
         ids = {"session_id": conversation.session_id, "user_id": conversation.user_id}
-        if word == "stop":
-            if await workflow.stop_instance(wanted, **ids):
-                record = workflow.agent_runs.instance(conversation, wanted)
-                closed = record is not None and record.status == INSTANCE_CLOSED
-                text = STOPPED_CLOSED_TEXT if closed else STOPPED_TEXT
-                app.session.add_success(text.format(instance=wanted))
-                return
-        else:
-            closed = await workflow.close_instance(wanted, **ids)
-            if closed:
-                app.session.add_success(CLOSED_TEXT.format(
-                    ids=", ".join(closed), instance=wanted,
-                    whose="its" if len(closed) == 1 else "their",
-                ))
-                return
+        closed = await workflow.close_instance(wanted, **ids)
+        if closed:
+            app.session.add_success(CLOSED_TEXT.format(
+                ids=", ".join(closed), instance=wanted,
+                whose="its" if len(closed) == 1 else "their",
+            ))
+            return
         _left_as_it_is(app, workflow, conversation, wanted)
+
+
+async def stop_agent(
+    app: Any, instance: str, conversation: "SessionRef | None" = None
+) -> None:
+    """The user's stop of the sub-agent ``instance``: ``/agent stop <id>``,
+    and Ctrl+C on a background run's dialog (``cli/background_input.py``).
+
+    The workflow's ``stop_instance`` (its run, if one works, cancelled by the
+    user; only the user may start its next run), in ``conversation`` (the
+    app's own by default), its records loaded first; then it says what it
+    did, or why not.
+
+    Raises:
+        Exception: What the workflow's stop raises.
+    """
+    workflow = _workflow(app)
+    if workflow is None:
+        return
+    if conversation is None:
+        conversation = workflow.session_ref(getattr(app, "session_id", None))
+    if not await _load(app, workflow, conversation):
+        return  # records that could not be read: nothing is tried on them
+    ids = {"session_id": conversation.session_id, "user_id": conversation.user_id}
+    if await workflow.stop_instance(instance, **ids):
+        record = workflow.agent_runs.instance(conversation, instance)
+        closed = record is not None and record.status == INSTANCE_CLOSED
+        text = STOPPED_CLOSED_TEXT if closed else STOPPED_TEXT
+        app.session.add_success(text.format(instance=instance))
+        return
+    _left_as_it_is(app, workflow, conversation, instance)
 
 
 def picker(

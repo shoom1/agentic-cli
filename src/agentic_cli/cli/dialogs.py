@@ -48,6 +48,11 @@ class DialogLock:
         self._owner: asyncio.Task[Any] | None = None
         self._depth = 0
 
+    @property
+    def owner(self) -> "asyncio.Task[Any] | None":
+        """The task whose dialog is open (it holds the lock), or None."""
+        return self._owner
+
     async def __aenter__(self) -> None:
         task = asyncio.current_task()
         if self._owner is not None and self._owner is task:

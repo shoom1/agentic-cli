@@ -699,3 +699,39 @@ def test_a_background_runs_question_is_asked_while_the_app_waits(tmp_path):
 
     assert (cwd / "bg-answer").read_text() == "teal"
     assert "Traceback" not in stderr
+
+
+def test_ctrl_c_on_a_background_runs_question_stops_that_run_and_the_app_stays(tmp_path):
+    """Ctrl+C on a background run's question, drawn while the app waits at
+    the prompt, stops that run as ``/agent stop`` does and says so; the app
+    does not exit, and the prompt takes the next line."""
+    import pexpect
+
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    console = Console(cwd, home, stderr="terminal")
+    try:
+        console.type_line("background ask")
+        console.expect("Started it in the background.")
+        console.expect(">>>")
+
+        (cwd / "bg-release").touch()
+        console.expect("researcher-1 asks")
+        console.expect("What colour?")
+        console.send("\x03")  # Ctrl+C on its dialog
+        index = console.child.expect_exact(
+            ["Stopped researcher-1: only you can start its next run.", "Goodbye!", pexpect.EOF],
+        )
+        assert index == 0, console.transcript[-400:]
+        console.type_line("hello")
+        console.expect("Echo: hello")
+        console.exit()
+    finally:
+        stderr = console.stderr_text()
+        console.close()
+
+    transcript = console.transcript
+    assert "Operation cancelled..." not in transcript
+    assert not (cwd / "bg-answer").exists()
+    assert "Traceback" not in stderr

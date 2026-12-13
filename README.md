@@ -1594,28 +1594,30 @@ reviewer = AgentConfig(name="reviewer", prompt="Check what was said.",
   the command ends or the line is sent; in that sub-agent's view, at once.
   The dialog is titled for it
   (`researcher-2 · Permission`, `researcher-2 asks`), and Esc denies that one
-  call (a question gets an empty answer) and the run goes on. A program
+  call (a question gets an empty answer) and the run goes on; Ctrl+C on it
+  stops that run, as `/agent stop <id>` does, and the app stays. A program
   answers them with the manager's `set_background_input(ask, ready=...)`
   (provisional; without one a question fails and a prompt is denied).
   `/agent <id>` of a working background sub-agent shows its run in the view
-  as it goes: Ctrl+C stops showing it, not the run, `/back` leaves at once,
-  and `/agent stop <id>` stops the run. `/new` and `/resume` leave background
-  runs working and the conversation held, so no other process opens it,
-  until the last ends (a question of one waits until you open it again, and
-  the CLI says so, once each time: "researcher-2 of conversation <id> needs
-  you: /resume <id> to answer it."); on the memory store, which keeps one
-  conversation, `/new` stops them ("Stopped 1 background sub-agent of the
-  conversation you left: the memory store keeps one conversation."). A release
-  (a model switch, a backend switch, closing the app, with a question waiting
-  too) ends it `interrupted`, waiting up to 5 seconds, and it can be
-  continued. Its end reaches the main agent in a notice: as soon as the
-  conversation is open and idle (no turn or command running, no sub-agent's
-  view open, the input line empty), also while the app waits at the prompt,
-  else when the turn or the command ends, the CLI runs one notice turn for
-  every background run that ended since the last ("[Automatic sub-agent
-  notification — not written by the user]", the ask, each run's result
-  envelope as JSON), whatever `job_auto_resume` says; each run is told once,
-  across a restart too, and one the app closed under is named instead
+  as it goes: Ctrl+C stops showing it, not the run (but on its question or
+  prompt, Ctrl+C stops the run), `/back` leaves at once, and `/agent stop
+  <id>` stops the run. `/new` and `/resume` leave background runs working and
+  the conversation held, so no other process opens it, until the last ends (a
+  question of one waits until you open it again, and the CLI says so, once
+  each time: "researcher-2 of conversation <id> needs you: /resume <id> to
+  answer it."); on the memory store, which keeps one conversation, `/new`
+  stops them ("Stopped 1 background sub-agent of the conversation you left:
+  the memory store keeps one conversation."). A release (a model switch, a
+  backend switch, closing the app, with a question waiting too) ends it
+  `interrupted`, waiting up to 5 seconds, and it can be continued. Its end
+  reaches the main agent in a notice: as soon as the conversation is open and
+  idle (no turn or command running, no sub-agent's view open, the input line
+  empty), also while the app waits at the prompt, else when the turn or the
+  command ends, the CLI runs one notice turn for every background run that
+  ended since the last ("[Automatic sub-agent notification — not written by
+  the user]", the ask, each run's result envelope as JSON), whatever
+  `job_auto_resume` says; each run is told once, across a restart too, and
+  one the app closed under is named instead
   ("These sub-agents were interrupted when the app closed: …"). In a view
   they wait for `/back`, counted in the status bar's `↻N`; while they work
   the status bar says `agents: 2 working · 1 queued` (`agents: 1 needs you`

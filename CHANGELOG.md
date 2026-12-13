@@ -610,9 +610,16 @@ the start of the entry's title.
   (`researcher-2 · Permission`, `researcher-2 asks`), one at a time with the
   turns' dialogs (`MessageProcessor.ask`), and Esc gives the dialog's default:
   a permission prompt denies that one call, a question gets an empty answer,
-  and the run goes on. Exiting with a request waiting (or its dialog on
-  screen) interrupts the run: no dialog shows after the prompt, the exit's
-  release ends it `interrupted`, and the next start names it.
+  and the run goes on. Ctrl+C on that dialog stops its run, as `/agent stop
+  <id>` does, and says what it says ("Stopped researcher-2: only you can
+  start its next run."); the dialog closes with the run, and the app stays.
+  This holds at the prompt (with no dialog on screen, Ctrl+C there still
+  exits) and in the instance's view (with none, it still only stops showing
+  the run) (`BackgroundInput.bind_ctrl_c`); a stop that fails is said once
+  ("Could not stop researcher-2: …"), and the dialog stays. Exiting with a
+  request waiting (or its dialog on screen) interrupts the run: no dialog
+  shows after the prompt, the exit's release ends it `interrupted`, and the
+  next start names it.
 - **`/new` and `/resume` while background sub-agents work.** On a durable
   store, on the same backend, they leave the conversation's background runs
   working (`/new <other backend>` or a conversation another backend keeps
@@ -638,11 +645,13 @@ the start of the entry's title.
   background: its run shows here as it goes. Ctrl+C stops showing it, not the
   run; /agent stop researcher-2 stops the run.". Ctrl+C stops the showing
   ("No longer showing researcher-2's run: it works on in the background."),
-  `/back` leaves without waiting for the run, and `/agent stop` stops it; a
-  line typed there is given to the run. A finished one's view shows its
-  recap, as before. New (provisional): the manager's `run_events(run, *,
-  session_id=None, user_id=None)`, `MessageProcessor.process_follow`, and
-  `AgentView.follow()`, `following` and `stop_following()`.
+  but on a dialog of its run it stops the run, as anywhere a background run's
+  dialog shows, `/back` leaves without waiting for the run, and `/agent stop`
+  stops it; a line typed there is given to the run. A finished one's view
+  shows its recap, as before. New (provisional): the manager's
+  `run_events(run, *, session_id=None, user_id=None)`,
+  `MessageProcessor.process_follow`, and `AgentView.follow()`, `following` and
+  `stop_following()`.
 - **The main agent is told its background sub-agents ended, in one notice
   for every run that ended since the last, on both backends.** A background
   run's end waits untold (`RunRecord.told`: None for a blocking run, False

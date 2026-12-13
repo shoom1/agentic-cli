@@ -39,7 +39,9 @@ What the workflow answers:
   run asks the user a free-text question ("What colour?") through the app's
   background approver (``set_background_input``: it waits for ``ready``,
   then ``ask``), writes the answer to a file ``bg-answer`` in the working
-  directory, and ends.
+  directory, and ends. The user's stop (``stop_instance``, what ``/agent
+  stop`` and Ctrl+C on its dialog call) ends it cancelled by the user, its
+  instance stopped.
 - anything else: ``Echo: <message>``, at once, and the call's usage: a
   4,000-token prompt against a 16,000-token trigger (``ctx 4k/16k (25%)``).
 
@@ -73,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -127,6 +130,10 @@ class ScriptedManager:
         #: Told as a ``background`` run ends (``on_background_end``), and its task.
         self._background_end: Any = None
         self._background_runs: set[asyncio.Task[None]] = set()
+        #: Each background instance's run task, by conversation and instance,
+        #: and the instances the user stops.
+        self._background_by_instance: dict[tuple[SessionRef, str], asyncio.Task[None]] = {}
+        self._stopped_by_user: set[str] = set()
         #: The app's background approver: its ``ask`` and ``ready``.
         self._background_input: tuple[Any, Any] | None = None
         self._sessions: set[str | None] = set()
@@ -310,6 +317,18 @@ class ScriptedManager:
     async def tell_root(self, text, *, session_id=None, user_id=None):
         yield WorkflowEvent.text(f"Told: {text.split(';')[0]}")
 
+    async def stop_instance(self, instance, *, session_id=None, user_id=None) -> bool:
+        """The user's stop of a background instance whose run works: its task
+        cancelled, waited for. False for any other."""
+        task = self._background_by_instance.get((self.session_ref(session_id), instance))
+        if task is None or task.done():
+            return False
+        self._stopped_by_user.add(instance)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        return True
+
     def on_background_end(self, callback) -> None:
         self._background_end = callback
 
@@ -333,18 +352,27 @@ class ScriptedManager:
 
     async def _in_background(self, conversation: SessionRef, ref, *, asks: bool = False) -> None:
         """A ``background`` run: it works until ``bg-release`` appears, then
-        (``background ask``) asks its question, then ends."""
-        while not Path("bg-release").exists():
-            await asyncio.sleep(0.05)
-        if asks and self._background_input is not None:
-            ask, ready = self._background_input
-            set_active_turn(conversation)  # a background run's context names its conversation
-            request = UserInputRequest(
-                request_id="bg", tool_name="ask_clarification", prompt="What colour?",
-                input_type=InputType.TEXT, run=ref,
-            )
-            await ready(request)
-            Path("bg-answer").write_text(await ask(request))
+        (``background ask``) asks its question, then ends; the user's stop
+        ends it cancelled."""
+        try:
+            while not Path("bg-release").exists():
+                await asyncio.sleep(0.05)
+            if asks and self._background_input is not None:
+                ask, ready = self._background_input
+                set_active_turn(conversation)  # a background run's context names its conversation
+                request = UserInputRequest(
+                    request_id="bg", tool_name="ask_clarification", prompt="What colour?",
+                    input_type=InputType.TEXT, run=ref,
+                )
+                await ready(request)
+                Path("bg-answer").write_text(await ask(request))
+        except asyncio.CancelledError:
+            if ref.instance in self._stopped_by_user:
+                self._observe(conversation, WorkflowEvent.agent_run(
+                    ref, "cancelled", call_id="c1", error="stopped by the user",
+                    cancelled_by="user", instance_status="stopped",
+                ))
+            raise
         self._observe(conversation, WorkflowEvent.agent_run(
             ref, "completed", call_id="c1", result="X is 42.", instance_status="idle",
         ))
@@ -379,6 +407,7 @@ class ScriptedManager:
             )
             self._background_runs.add(task)
             task.add_done_callback(self._background_runs.discard)
+            self._background_by_instance[(conversation, ref.instance)] = task
             yield WorkflowEvent.text("Started it in the background.")
         elif message == "slow":
             yield WorkflowEvent.thinking("Working on it")

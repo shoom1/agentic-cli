@@ -17,7 +17,16 @@ import time
 
 import pytest
 
-from agentic_cli.workflow.agents import RUN_COMPLETED, RUN_INPUT_REQUIRED, RUN_INTERRUPTED
+from agentic_cli.workflow.agents import (
+    INSTANCE_IDLE,
+    INSTANCE_STOPPED,
+    RUN_CANCELLED,
+    RUN_COMPLETED,
+    RUN_INPUT_REQUIRED,
+    RUN_INTERRUPTED,
+    RUN_RUNNING,
+)
+from agentic_cli.cli.agent_view import NOT_FOLLOWING
 from agentic_cli.workflow.events import UserInputRequest
 from agentic_cli.workflow.permissions.prompt import ALLOW_ONCE_CHOICE
 from tests.cli.test_background_notices import app_on, quiet_app, said  # noqa: F401 - fixture
@@ -594,3 +603,173 @@ class TestAskingEndsWithThePrompt:
 
             assert shown == []
             assert crew.records()[0].status == RUN_INPUT_REQUIRED
+
+
+#: What ``/agent stop researcher-1`` says, and Ctrl+C on its dialog too.
+STOPPED_RESEARCHER = "Stopped researcher-1: only you can start its next run."
+
+
+def ctrl_c(app):
+    """Ctrl+C as the app binds it (``_bind_ctrl_c``, as ``run()`` does) on a
+    real session's key bindings: the handler prompt_toolkit would run now,
+    the last one added whose filter holds (thinking-prompt's ``cancel``, at
+    an idle prompt, exits the app)."""
+    from prompt_toolkit.keys import Keys
+    from thinking_prompt import ThinkingPromptSession
+
+    session = ThinkingPromptSession(message=">>> ")
+    app._bind_ctrl_c(session)
+
+    def handler():
+        bound = session.app.key_bindings.get_bindings_for_keys((Keys.ControlC,))
+        return [binding for binding in bound if binding.filter()][-1].handler
+
+    return handler
+
+
+def on_screen_until_closed(app) -> asyncio.Event:
+    """Each permission dialog stays on screen until it is closed (its asking
+    task cancelled); the event is set as one shows."""
+    on_screen = asyncio.Event()
+
+    async def dropdown_dialog(**kwargs):
+        on_screen.set()
+        await asyncio.get_running_loop().create_future()
+
+    app.session.dropdown_dialog.side_effect = dropdown_dialog
+    return on_screen
+
+
+def by_instance(crew) -> dict[str, tuple[str, str | None]]:
+    """Each instance's latest run: its status and who cancelled it."""
+    return {r.ref.instance: (r.status, r.cancelled_by) for r in crew.records()}
+
+
+class TestCtrlCOnItsDialog:
+    """Ctrl+C on a background run's dialog stops that run, as ``/agent stop``
+    does (cancelled by the user, the instance stopped, the dialog closed with
+    it, the same line said); the app stays, and other runs work on."""
+
+    async def test_at_the_prompt_it_stops_that_run_and_the_app_stays(self, make_crew, project):
+        crew = make_crew(
+            writer_team(), coordinator=both(),
+            researcher=[calls(use("write_file", "r1", path="x.txt", content="1")),
+                        calls(use("contract_block", "r2"))],
+            writer=[calls(use("contract_hold", "w1")), says("Held.")],
+        )
+        app = await app_on(crew)
+        on_screen = on_screen_until_closed(app)
+        pressed = ctrl_c(app)
+
+        async with app._background_input.running():
+            await app.process_input("Go.")
+            await asyncio.wait_for(on_screen.wait(), 10)  # researcher-1's
+            await asyncio.wait_for(HELD["started"].wait(), 10)  # writer-1 works on
+            handler = pressed()
+            assert handler.__name__ != "cancel"  # thinking-prompt's: it exits the app
+
+            handler(None)
+            await until(lambda: by_instance(crew)["researcher-1"][0] == RUN_CANCELLED)
+            await asyncio.wait_for(app._background_input.stops_settled(), 10)
+
+            assert by_instance(crew) == {
+                "researcher-1": (RUN_CANCELLED, "user"), "writer-1": (RUN_RUNNING, None),
+            }
+            assert pressed().__name__ == "cancel"  # no dialog: thinking-prompt's again
+            HELD["go"].set()
+            await until(lambda: not crew.background())
+
+        assert dict(crew.instances())["researcher-1"] == INSTANCE_STOPPED
+        assert by_instance(crew)["writer-1"] == (RUN_COMPLETED, None)
+        assert said(app.session, "add_success") == [STOPPED_RESEARCHER]
+        assert not (project / "x.txt").exists()
+
+    async def test_in_its_view_it_stops_the_run_not_only_the_showing(self, make_crew, project):
+        crew, app = await started_and_held(make_crew)
+        on_screen = on_screen_until_closed(app)
+        pressed = ctrl_c(app)
+
+        async with app._background_input.running():
+            await app.process_input("/agent researcher-1")
+            assert app.agent_view.following
+            HELD["go"].set()
+            await asyncio.wait_for(on_screen.wait(), 10)
+
+            pressed()(None)
+            await until(lambda: by_instance(crew)["researcher-1"][0] == RUN_CANCELLED
+                        or not app.agent_view.following)
+            assert by_instance(crew) == {"researcher-1": (RUN_CANCELLED, "user")}
+            await asyncio.wait_for(app._background_input.stops_settled(), 10)
+            await until(lambda: not app.agent_view.following)
+
+        assert by_instance(crew) == {"researcher-1": (RUN_CANCELLED, "user")}
+        assert crew.instances() == [("researcher-1", INSTANCE_STOPPED)]
+        assert app.agent_view is not None  # the view stays open
+        assert said(app.session, "add_success") == [STOPPED_RESEARCHER]
+        assert NOT_FOLLOWING.format(instance="researcher-1") not in said(app.session, "add_message")
+        assert not (project / "x.txt").exists()
+
+    async def test_a_run_already_being_stopped_is_left_to_its_stop(self, make_crew):
+        """Its run is stopped (here by its parent) while the dialog is still on
+        screen, closing: the press stops nothing more and says nothing, and
+        the app stays."""
+        crew, app = await started_and_held(make_crew)
+        on_screen, closing, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def dropdown_dialog(**kwargs):
+            on_screen.set()
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                closing.set()  # its run's cancel reached it: still on screen
+                await closed.wait()
+                raise
+
+        app.session.dropdown_dialog.side_effect = dropdown_dialog
+        pressed = ctrl_c(app)
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await asyncio.wait_for(on_screen.wait(), 10)
+            assert crew.cancel("researcher-1#1", by="parent", error="no longer needed")
+            await asyncio.wait_for(closing.wait(), 10)
+            handler = pressed()
+            assert handler.__name__ != "cancel"  # thinking-prompt's: it exits the app
+
+            handler(None)
+            assert not app._background_input._stops  # no stop started
+            closed.set()
+            await until(lambda: not crew.background())
+            await asyncio.wait_for(app._background_input.stops_settled(), 10)
+
+        assert by_instance(crew) == {"researcher-1": (RUN_CANCELLED, "parent")}
+        assert crew.instances() == [("researcher-1", INSTANCE_IDLE)]
+        assert said(app.session, "add_success") == []
+
+    async def test_a_stop_that_fails_is_said_once_and_the_dialog_stays(
+        self, make_crew, monkeypatch
+    ):
+        crew, app = await started_and_held(make_crew)
+        on_screen = on_screen_until_closed(app)
+        pressed = ctrl_c(app)
+
+        async def stop_instance(instance, **ids):
+            raise RuntimeError("the records could not be read")
+
+        monkeypatch.setattr(crew.manager, "stop_instance", stop_instance)
+
+        async with app._background_input.running():
+            HELD["go"].set()
+            await asyncio.wait_for(on_screen.wait(), 10)
+            handler = pressed()
+            assert handler.__name__ != "cancel"  # thinking-prompt's: it exits the app
+            handler(None)
+            await asyncio.wait_for(app._background_input.stops_settled(), 10)
+
+            assert said(app.session, "add_error") == [
+                "Could not stop researcher-1: the records could not be read"
+            ]
+            assert by_instance(crew) == {"researcher-1": (RUN_INPUT_REQUIRED, None)}
+            assert pressed().__name__ != "cancel"  # its dialog still on screen
+
+        await asyncio.wait_for(crew.manager.cleanup(), 10)  # the release interrupts it

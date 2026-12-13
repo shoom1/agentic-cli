@@ -2449,6 +2449,29 @@ class BaseCLIApp:
             each_tick=self._background_input.wake,
         )
 
+    def _bind_ctrl_c(self, session: ThinkingPromptSession) -> None:
+        """Give ``session`` the app's own Ctrl+C bindings, for what runs
+        outside the input handler (``run()``, before the prompt shows).
+
+        prompt_toolkit runs the last binding added whose filter holds; any
+        other time Ctrl+C is thinking-prompt's.
+        """
+        # Ctrl+C stops the run in a sub-agent's view, which works outside
+        # the input handler. A session that takes no binding leaves Ctrl+C
+        # to thinking-prompt's own handling in a view: it ends the boxes
+        # and the run goes on, until /exit interrupts it or it ends.
+        if not bind_ctrl_c(session, lambda: self._agent_view):
+            logger.info("agent_view_ctrl_c_not_bound")
+        # Ctrl+C stops a background sub-agents' notice told while the app
+        # waits at the prompt, which runs outside the input handler too.
+        if not self._background_notices.bind_ctrl_c(session):
+            logger.info("background_notice_ctrl_c_not_bound")
+        # Ctrl+C on a background run's dialog stops that run, as /agent stop
+        # does: added last, it wins over the two above (and the view's) while
+        # such a dialog is on screen.
+        if not self._background_input.bind_ctrl_c(session):
+            logger.info("background_dialog_ctrl_c_not_bound")
+
     async def run(self) -> None:
         """Run the main application loop.
 
@@ -2494,16 +2517,7 @@ class BaseCLIApp:
                     return
                 await self.process_input(text)
 
-            # Ctrl+C stops the run in a sub-agent's view, which works outside
-            # the input handler. A session that takes no binding leaves Ctrl+C
-            # to thinking-prompt's own handling in a view: it ends the boxes
-            # and the run goes on, until /exit interrupts it or it ends.
-            if not bind_ctrl_c(self.session, lambda: self._agent_view):
-                logger.info("agent_view_ctrl_c_not_bound")
-            # Ctrl+C stops a background sub-agents' notice told while the app
-            # waits at the prompt, which runs outside the input handler too.
-            if not self._background_notices.bind_ctrl_c(self.session):
-                logger.info("background_notice_ctrl_c_not_bound")
+            self._bind_ctrl_c(self.session)
 
             # Keep long-running jobs visible in the status bar while the
             # session runs, independent of the agent loop.
