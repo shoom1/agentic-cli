@@ -1795,9 +1795,14 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         A cancel of the run alone (its control's: a limit, its parent or the
         user) stops it so too, and it returns what it has: the last text it
         wrote and the shared keys it changed; ``Delegations`` ends it
-        cancelled. Once its stream has ended its work is done
-        (``RunControl.finish``): a cancel of the run alone while its state
-        is read back does nothing.
+        cancelled. A stream that ends with its answer while a message steered
+        to it during that model call waits untaken
+        (``RunControl.finish_or_go_on``) is followed by another invocation on
+        its child session, with no message of its own: its first model call
+        takes the message (``RunControlPlugin``), and so on until none waits;
+        the run's answer and outcome are its last answer's. Once its stream
+        has ended otherwise its work is done (``RunControl.finish``): a
+        cancel of the run alone while its state is read back does nothing.
 
         Returns:
             Its last answer with text, that answer's outcome mark, the shared
@@ -1859,21 +1864,39 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
         key = (conversation, run.ref.run or "")
         if chosen is not None:
             self._chosen_runs[key] = chosen
-        stream = runner.run_async(
-            user_id=conversation.user_id,
-            session_id=session_id,
-            new_message=types.Content(role="user", parts=[types.Part.from_text(text=run.message)]),
-            state_delta=state_delta,
-            run_config=self._run_config(),
-            abort_signal=aborted,
+        new_message: types.Content | None = types.Content(
+            role="user", parts=[types.Part.from_text(text=run.message)]
         )
         try:
-            merging = live_events.merged(stream, live_events.LiveEvents(), on_stop=aborted.set)
-            async with contextlib.aclosing(merging) as items:
-                async for item in items:
-                    self._report_raw_log()
-                    async for event in processor.process_event(item, conversation.session_id):
-                        live_events.report(event)
+            while True:
+                stream = runner.run_async(
+                    user_id=conversation.user_id,
+                    session_id=session_id,
+                    new_message=new_message,
+                    state_delta=state_delta,
+                    run_config=self._run_config(),
+                    abort_signal=aborted,
+                )
+                merging = live_events.merged(
+                    stream, live_events.LiveEvents(), on_stop=aborted.set
+                )
+                async with contextlib.aclosing(merging) as items:
+                    async for item in items:
+                        self._report_raw_log()
+                        async for event in processor.process_event(
+                            item, conversation.session_id
+                        ):
+                            live_events.report(event)
+                # Its work has ended, unless it answered and a message steered
+                # to it came during its last model call: then it goes on, in
+                # another invocation on its child session with no message of
+                # its own (ADK appends none), and its next model call takes
+                # the message (RunControlPlugin), stored there once. Its
+                # outcome is that of its last answer.
+                if processor.failure is not None or not run.control.finish_or_go_on():
+                    break
+                new_message, state_delta = None, None
+                processor.outcome = None
         except asyncio.CancelledError:
             # The run's own cancel has stopped it as above; any other (its
             # turn's) goes on.
@@ -1889,7 +1912,8 @@ class GoogleADKWorkflowManager(BaseWorkflowManager):
             self._chosen_runs.pop(key, None)
             self._report_raw_log()
         # Its work has ended: a limit or a stop landing during the read of
-        # its state below must not discard the answer it made.
+        # its state below must not discard the answer it made. A stream that
+        # answered finished it above; a failure or its own cancel, here.
         run.control.finish()
         failure = processor.failure if run.control.cancelled is None else None
         if raised is None and failure is not None and failure[1] == OVERFLOW_ERROR_CODE:

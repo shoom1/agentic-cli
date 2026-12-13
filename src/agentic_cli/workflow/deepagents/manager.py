@@ -940,7 +940,12 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
         cancel of the run alone (its control's: a limit, its parent or the
         user) closes its stream, which stops its graph, and it returns what
         it has: the last text it wrote and the shared keys it changed, as of
-        its last finished step; ``Delegations`` ends it cancelled.
+        its last finished step; ``Delegations`` ends it cancelled. A stream
+        that ends with its answer while a message steered to it during that
+        model call waits untaken (``RunControl.finish_or_go_on``) is followed
+        by another on its thread, its input no message: its next model call
+        takes the message (``RunControlMiddleware.abefore_model``), and so on
+        until none waits; its answer and state are read from the last.
 
         The run is on its instance's own thread of the manager's checkpointer
         (``instance_run_config``): a first run starts it with the task
@@ -1044,20 +1049,29 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
         start: dict[str, Any] | None = None
         detached = var_child_runnable_config.set(None)
         try:
-            stream = graph.astream(
-                inputs,
-                instance_run_config(conversation, run.ref.instance, callbacks=[callback]),
-                stream_mode=["updates", "values"],
-            )
-            async with contextlib.aclosing(stream) as items:
-                async for mode, payload in items:
-                    if mode == "values":
-                        if start is None:
-                            start = payload
-                        final = payload
-                        continue
-                    for event in processor.process((), mode, payload):
-                        live_events.report(event)
+            streamed: dict[str, Any] = inputs
+            while True:
+                config = instance_run_config(
+                    conversation, run.ref.instance, callbacks=[callback]
+                )
+                modes = ["updates", "values"]
+                stream = graph.astream(streamed, config, stream_mode=modes)
+                async with contextlib.aclosing(stream) as items:
+                    async for mode, payload in items:
+                        if mode == "values":
+                            if start is None:
+                                start = payload
+                            final = payload
+                            continue
+                        for event in processor.process((), mode, payload):
+                            live_events.report(event)
+                # Its work has ended, unless a message steered to it came
+                # during its last model call: then it goes on, on its
+                # thread, with no input of its own, and its next model call
+                # takes the message (RunControlMiddleware.abefore_model).
+                if not run.control.finish_or_go_on():
+                    break
+                streamed = {"messages": []}
         except asyncio.CancelledError:
             # Its instance's next run answers the calls this one left open
             # with what stopped it, the user or its cause (as ADK seals
@@ -1091,7 +1105,8 @@ class DeepAgentsWorkflowManager(BaseWorkflowManager):
         finally:
             var_child_runnable_config.reset(detached)
         # Its work has ended (nothing below waits; as ADK's, which reads its
-        # state back): no cancel of the run alone stops it now.
+        # state back): no cancel of the run alone stops it now. A stream that
+        # ended finished it above; one its own cancel stopped finishes here.
         run.control.finish()
         answers = _answers_in(final, task.id)
         plan, tasks = own_plan_and_tasks(final)
